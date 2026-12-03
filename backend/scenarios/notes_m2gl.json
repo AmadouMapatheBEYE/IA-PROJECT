@@ -1,0 +1,62 @@
+{
+  "id": "wf-notes-m2gl",
+  "nom": "Calcul notes M2GL — Scénario démo",
+  "blocs": [
+    {
+      "id": "entree-1",
+      "type": "entree",
+      "label": "Entrée Chat",
+      "config": { "message_accueil": "Bonjour ! Je vais calculer les moyennes M2GL." },
+      "position": { "x": 50, "y": 250 }
+    },
+    {
+      "id": "agent-1",
+      "type": "agent",
+      "label": "Agent Notes",
+      "config": {
+        "fournisseur": "openai",
+        "modele": "gpt-4o-mini",
+        "temperature": 0.0,
+        "max_iterations": 15,
+        "systeme": "Tu es un assistant spécialisé dans le traitement de notes étudiantes.\n\nRègle de calcul : note_module = 0.4 × CC + 0.6 × Examen.\nABS = absent = note 0 pour ce composant.\n\nLes matières et coefficients sont :\n- Agents IA : coeff 3\n- Génie logiciel avancé : coeff 3\n- Architecture logicielle : coeff 2\n- Bases de données avancées : coeff 2\n- Gestion de projet : coeff 1\n\nMoyenne générale pondérée = somme(note_module × coeff) / somme(coeff).\n\nTu dois utiliser les outils disponibles pour lire le fichier Excel, calculer toutes les notes, créer un nouveau classeur de résultats, archiver l'ancien fichier, puis rédiger un résumé."
+      },
+      "position": { "x": 350, "y": 250 }
+    },
+    {
+      "id": "outil-excel",
+      "type": "outil",
+      "label": "Excel Tool",
+      "config": {
+        "type_outil": "excel_tool",
+        "racine": "./work",
+        "human_in_the_loop": true
+      },
+      "position": { "x": 650, "y": 100 }
+    },
+    {
+      "id": "outil-fs",
+      "type": "outil",
+      "label": "FS Tool",
+      "config": {
+        "type_outil": "fs_tool",
+        "racine": "./work",
+        "human_in_the_loop": true,
+        "suppression_activee": false
+      },
+      "position": { "x": 650, "y": 400 }
+    },
+    {
+      "id": "sortie-1",
+      "type": "sortie",
+      "label": "Sortie",
+      "config": { "format": "markdown" },
+      "position": { "x": 950, "y": 250 }
+    }
+  ],
+  "aretes": [
+    { "id": "e1-a1", "source": "entree-1", "target": "agent-1" },
+    { "id": "a1-o-excel", "source": "agent-1", "target": "outil-excel" },
+    { "id": "a1-o-fs", "source": "agent-1", "target": "outil-fs" },
+    { "id": "a1-s1", "source": "agent-1", "target": "sortie-1" }
+  ]
+}
