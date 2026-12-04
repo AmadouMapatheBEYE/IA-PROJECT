@@ -1,62 +1,22 @@
 {
-  "id": "wf-notes-m2gl",
-  "nom": "Calcul notes M2GL — Scénario démo",
-  "blocs": [
-    {
-      "id": "entree-1",
-      "type": "entree",
-      "label": "Entrée Chat",
-      "config": { "message_accueil": "Bonjour ! Je vais calculer les moyennes M2GL." },
-      "position": { "x": 50, "y": 250 }
-    },
-    {
-      "id": "agent-1",
-      "type": "agent",
-      "label": "Agent Notes",
-      "config": {
-        "fournisseur": "openai",
-        "modele": "gpt-4o-mini",
-        "temperature": 0.0,
-        "max_iterations": 15,
-        "systeme": "Tu es un assistant spécialisé dans le traitement de notes étudiantes.\n\nRègle de calcul : note_module = 0.4 × CC + 0.6 × Examen.\nABS = absent = note 0 pour ce composant.\n\nLes matières et coefficients sont :\n- Agents IA : coeff 3\n- Génie logiciel avancé : coeff 3\n- Architecture logicielle : coeff 2\n- Bases de données avancées : coeff 2\n- Gestion de projet : coeff 1\n\nMoyenne générale pondérée = somme(note_module × coeff) / somme(coeff).\n\nTu dois utiliser les outils disponibles pour lire le fichier Excel, calculer toutes les notes, créer un nouveau classeur de résultats, archiver l'ancien fichier, puis rédiger un résumé."
-      },
-      "position": { "x": 350, "y": 250 }
-    },
-    {
-      "id": "outil-excel",
-      "type": "outil",
-      "label": "Excel Tool",
-      "config": {
-        "type_outil": "excel_tool",
-        "racine": "./work",
-        "human_in_the_loop": true
-      },
-      "position": { "x": 650, "y": 100 }
-    },
-    {
-      "id": "outil-fs",
-      "type": "outil",
-      "label": "FS Tool",
-      "config": {
-        "type_outil": "fs_tool",
-        "racine": "./work",
-        "human_in_the_loop": true,
-        "suppression_activee": false
-      },
-      "position": { "x": 650, "y": 400 }
-    },
-    {
-      "id": "sortie-1",
-      "type": "sortie",
-      "label": "Sortie",
-      "config": { "format": "markdown" },
-      "position": { "x": 950, "y": 250 }
-    }
+  "id": "wf-notes",
+  "name": "Rapport de notes M2GL",
+  "nodes": [
+    {"id": "in", "type": "input", "position": {"x": 0, "y": 80},
+     "data": {"welcome_message": "Bonjour ! Demandez-moi de traiter les notes M2GL."}},
+    {"id": "agent", "type": "agent", "position": {"x": 320, "y": 80},
+     "data": {"provider": "ollama", "model": "qwen2.5:3b", "temperature": 0, "max_iterations": 12, "memory": false, "system_prompt": "Tu es l'assistant de la scolarité. Tu agis uniquement avec les outils, un seul appel à la fois, et tu attends son résultat avant le suivant.\nLes outils Excel travaillent dans le dossier data : le classeur s'appelle notes_M2GL.xlsx. Les outils Fichiers travaillent un niveau au-dessus : le même classeur est data/notes_M2GL.xlsx.\nPour traiter les notes, suis ces étapes dans l'ordre :\n1. excel_ajouter_moyennes avec fichier=notes_M2GL.xlsx\n2. excel_creer_classement avec source=notes_M2GL.xlsx et destination=resultats.xlsx\n3. fs_deplacer avec source=data/notes_M2GL.xlsx et destination=data/archives/notes_M2GL.xlsx\nNe calcule jamais les notes toi-même. Ne déplace jamais resultats.xlsx. Si une action est refusée, ne la retente pas. Termine par un court résumé en français des fichiers créés ou déplacés."}},
+    {"id": "excel", "type": "excel_tool", "position": {"x": 180, "y": 300},
+     "data": {"root": "workspace/data", "allow_read": true, "allow_write": true, "allow_calculations": true, "human_review": true}},
+    {"id": "fs", "type": "fs_tool", "position": {"x": 460, "y": 300},
+     "data": {"root": "workspace", "extensions": [".xlsx", ".csv", ".txt"],
+              "allow_write": true, "allow_delete": false, "human_review": true}},
+    {"id": "out", "type": "output", "position": {"x": 640, "y": 80}, "data": {"format": "markdown"}}
   ],
-  "aretes": [
-    { "id": "e1-a1", "source": "entree-1", "target": "agent-1" },
-    { "id": "a1-o-excel", "source": "agent-1", "target": "outil-excel" },
-    { "id": "a1-o-fs", "source": "agent-1", "target": "outil-fs" },
-    { "id": "a1-s1", "source": "agent-1", "target": "sortie-1" }
+  "edges": [
+    {"id": "e-in", "source": "in", "target": "agent"},
+    {"id": "e-excel", "source": "excel", "target": "agent", "targetHandle": "tools"},
+    {"id": "e-fs", "source": "fs", "target": "agent", "targetHandle": "tools"},
+    {"id": "e-out", "source": "agent", "target": "out"}
   ]
 }

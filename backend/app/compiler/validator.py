@@ -1,88 +1,84 @@
-"""
-Validation sémantique d'un Workflow avant compilation.
-Renvoie une liste d'erreurs (vide = valide).
-"""
+"""Validation sémantique d'un workflow : liste d'erreurs par bloc (vide = valide)."""
 from __future__ import annotations
 
-from app.compiler.schema import Workflow, TypeBloc
+from collections import Counter
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from app.compiler.schema import TYPES_OUTILS, Workflow
+from app.settings import base_dir, workspace_dir
+
+NOMS = {"input": "Entrée", "agent": "Agent", "excel_tool": "Excel", "fs_tool": "Fichiers", "output": "Sortie"}
+
+
+def resoudre_racine(root: str) -> Path:
+    """Dossier racine d'un bloc outil : il doit se trouver dans workspace/."""
+    chemin = (base_dir() / root).resolve()
+    if not chemin.is_relative_to(workspace_dir().resolve()):
+        raise PermissionError(f"Le dossier « {root} » doit se trouver dans workspace/")
+    return chemin
 
 
 def valider(wf: Workflow) -> list[dict]:
-    """
-    Vérifie :
-    - au moins un bloc Entrée et un bloc Sortie
-    - chaque bloc Agent a au moins un outil relié sur sa poignée 'tools'
-    - chaque bloc Outil a exactement un Agent en amont
-    - pas de cycles (DFS)
-    - les blocs référencés dans les arêtes existent
-    - les dossiers racines des outils sont spécifiés
-    """
-    erreurs = []
-    ids = {b.id for b in wf.blocs}
+    erreurs: list[dict] = []
 
-    # Arêtes valides
-    for a in wf.aretes:
-        if a.source not in ids:
-            erreurs.append({"bloc": a.source, "message": f"Arête {a.id} : bloc source inconnu '{a.source}'"})
-        if a.target not in ids:
-            erreurs.append({"bloc": a.target, "message": f"Arête {a.id} : bloc cible inconnu '{a.target}'"})
+    def erreur(noeud: str | None, message: str) -> None:
+        erreurs.append({"node": noeud, "message": message})
 
-    entrees = [b for b in wf.blocs if b.type == TypeBloc.entree]
-    sorties = [b for b in wf.blocs if b.type == TypeBloc.sortie]
-    agents = [b for b in wf.blocs if b.type == TypeBloc.agent]
-    outils = [b for b in wf.blocs if b.type == TypeBloc.outil]
+    for identifiant, nombre in Counter(n.id for n in wf.nodes).items():
+        if nombre > 1:
+            erreur(identifiant, f"Identifiant de bloc en double : {identifiant}")
 
-    if not entrees:
-        erreurs.append({"bloc": None, "message": "Le workflow doit contenir au moins un bloc Entrée"})
-    if not sorties:
-        erreurs.append({"bloc": None, "message": "Le workflow doit contenir au moins un bloc Sortie"})
+    for type_bloc in ("input", "agent", "output"):
+        nombre = len(wf.noeuds_de_type(type_bloc))
+        if nombre != 1:
+            erreur(None, f"Il faut exactement un bloc {NOMS[type_bloc]} (trouvé : {nombre})")
+    for type_bloc in TYPES_OUTILS:
+        if len(wf.noeuds_de_type(type_bloc)) > 1:
+            erreur(None, f"Un seul bloc {NOMS[type_bloc]} est autorisé (les noms de fonctions seraient en double)")
 
-    # Chaque agent doit avoir un modèle
-    for agent in agents:
-        if not agent.config.get("modele"):
-            erreurs.append({"bloc": agent.id, "message": f"Bloc Agent '{agent.label}' : aucun modèle configuré"})
+    for n in wf.nodes:
+        try:
+            config = n.config()
+        except ValidationError as e:
+            for detail in e.errors():
+                champ = ".".join(str(p) for p in detail["loc"]) or "data"
+                if n.type == "agent" and champ == "model":
+                    erreur(n.id, "Agent sans modèle")
+                else:
+                    erreur(n.id, f"Bloc {NOMS[n.type]}, champ « {champ} » : {detail['msg']}")
+            continue
+        if n.type in TYPES_OUTILS:
+            try:
+                if not resoudre_racine(config.root).is_dir():
+                    erreur(n.id, f"Dossier inexistant : {config.root}")
+            except PermissionError as e:
+                erreur(n.id, str(e))
 
-    # Chaque outil doit avoir une racine
-    for outil in outils:
-        if not outil.config.get("racine"):
-            erreurs.append({"bloc": outil.id, "message": f"Bloc Outil '{outil.label}' : dossier racine non spécifié"})
-        if not outil.config.get("type_outil"):
-            erreurs.append({"bloc": outil.id, "message": f"Bloc Outil '{outil.label}' : type_outil non spécifié"})
+    par_id = {n.id: n for n in wf.nodes}
+    liens = set()
+    for e in wf.edges:
+        source, cible = par_id.get(e.source), par_id.get(e.target)
+        if source is None or cible is None:
+            erreur(None, f"Connexion vers un bloc inconnu : {e.source} -> {e.target}")
+            continue
+        vers_outils = e.targetHandle == "tools"
+        if source.type in TYPES_OUTILS and cible.type == "agent" and vers_outils:
+            liens.add(source.id)
+        elif source.type == "input" and cible.type == "agent" and not vers_outils:
+            liens.add("entree")
+        elif source.type == "agent" and cible.type == "output":
+            liens.add("sortie")
+        else:
+            erreur(source.id, f"Connexion non autorisée : {NOMS[source.type]} -> {NOMS[cible.type]}")
 
-    # Chaque outil doit être relié à au moins un agent
-    for outil in outils:
-        amont = wf.predecesseurs(outil.id) + wf.successeurs(outil.id)
-        agents_connectes = [b for b in amont if b.type == TypeBloc.agent]
-        if not agents_connectes:
-            erreurs.append({"bloc": outil.id, "message": f"Bloc Outil '{outil.label}' non relié à un Agent"})
-
-    # Détection de cycles (DFS)
-    if _a_un_cycle(wf):
-        erreurs.append({"bloc": None, "message": "Le workflow contient un cycle"})
+    if "entree" not in liens:
+        erreur(None, "L'Entrée doit être reliée à l'Agent")
+    if "sortie" not in liens:
+        erreur(None, "L'Agent doit être relié à la Sortie")
+    for n in wf.noeuds_de_type(*TYPES_OUTILS):
+        if n.id not in liens:
+            erreur(n.id, f"Outil non relié à la poignée « outils » de l'Agent : {NOMS[n.type]}")
 
     return erreurs
-
-
-def _a_un_cycle(wf: Workflow) -> bool:
-    adjacence: dict[str, list[str]] = {b.id: [] for b in wf.blocs}
-    for a in wf.aretes:
-        if a.source in adjacence:
-            adjacence[a.source].append(a.target)
-
-    visite: set[str] = set()
-    en_cours: set[str] = set()
-
-    def dfs(nid: str) -> bool:
-        if nid in en_cours:
-            return True
-        if nid in visite:
-            return False
-        en_cours.add(nid)
-        for voisin in adjacence.get(nid, []):
-            if dfs(voisin):
-                return True
-        en_cours.discard(nid)
-        visite.add(nid)
-        return False
-
-    return any(dfs(b.id) for b in wf.blocs if b.id not in visite)
