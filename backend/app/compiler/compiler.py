@@ -1,223 +1,187 @@
 """
-Compilateur JSON Workflow → LangGraph exécutable.
+Compilateur : JSON du workflow -> StateGraph LangGraph.
 
-Prend un objet Workflow validé et construit :
-  - les outils LangChain depuis les blocs Outil
-  - le LLM depuis le bloc Agent
-  - un StateGraph LangGraph avec :
-      • nœud « agent » (raisonnement ReAct)
-      • nœud « tools » (exécution des outils)
-      • interruption human-in-the-loop avant toute écriture
-      • checkpointer MemorySaver pour la mémoire / reprise
+    START -> modele -+-> validation -> outils -+-> modele
+                     |       ^  '-- refus -----|---^
+                     |       '--- appel suivant'
+                     '-> END
+
+Les appels d'un même message sont traités un par un, dans l'ordre : le modèle peut
+enchaîner des actions dépendantes, et chaque écriture a sa propre validation.
 """
 from __future__ import annotations
 
-import logging
 import os
-from pathlib import Path
-from typing import Any, Annotated
+import time
+from typing import Any, Callable, Literal
 
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from langchain_core.language_models import BaseChatModel
-from langgraph.graph import StateGraph, END
-from langgraph.graph.message import add_messages
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
-from langgraph.checkpoint.memory import MemorySaver
-from pydantic import BaseModel
+from langgraph.types import Command, interrupt
 
-from app.compiler.schema import Workflow, TypeBloc, ConfigAgent, ConfigOutil
-from app.tools import FABRIQUES, ExcelConfig, FsConfig
+from app.compiler.schema import AgentData, Workflow
+from app.compiler.validator import resoudre_racine
+from app.tools.excel_tool import ECRITURES as ECRITURES_EXCEL, fabrique_excel
+from app.tools.fs_tool import ECRITURES as ECRITURES_FS, fabrique_fs
 
-logger = logging.getLogger(__name__)
+FABRIQUES = {"excel_tool": fabrique_excel, "fs_tool": fabrique_fs}
+ECRITURES = ECRITURES_EXCEL | ECRITURES_FS
 
-DOSSIER_TRAVAIL = Path(os.getenv("WORK_DIR", "./work")).resolve()
-
-
-# ---------------------------------------------------------------------------
-# État du graphe
-# ---------------------------------------------------------------------------
-
-class EtatAgent(BaseModel):
-    messages: Annotated[list[BaseMessage], add_messages] = []
-
-    class Config:
-        arbitrary_types_allowed = True
+Emetteur = Callable[[str, dict], None]
+Journal = Callable[[dict], None]
 
 
-# ---------------------------------------------------------------------------
-# Construction du LLM
-# ---------------------------------------------------------------------------
-
-def _construire_llm(config: ConfigAgent) -> BaseChatModel:
-    fournisseur = config.fournisseur.lower()
-
-    if fournisseur == "openai":
-        from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
-            model=config.modele,
-            temperature=config.temperature,
-        )
-    elif fournisseur == "google":
+def creer_modele(config: AgentData) -> BaseChatModel:
+    options = {"model": config.model, "temperature": config.temperature}
+    if config.provider == "google":
         from langchain_google_genai import ChatGoogleGenerativeAI
-        return ChatGoogleGenerativeAI(
-            model=config.modele,
-            temperature=config.temperature,
-        )
-    elif fournisseur == "ollama":
-        from langchain_ollama import ChatOllama
-        return ChatOllama(
-            model=config.modele,
-            temperature=config.temperature,
-        )
-    else:
-        raise ValueError(f"Fournisseur LLM inconnu : {fournisseur!r}")
+        return ChatGoogleGenerativeAI(**options)
+    if config.provider == "openai":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(**options)
+    if config.provider == "groq":
+        from langchain_groq import ChatGroq
+        return ChatGroq(**options)
+    from langchain_ollama import ChatOllama
+    # La fenêtre par défaut d'Ollama (4096 tokens) tronquerait la conversation sans le dire.
+    return ChatOllama(**options, base_url=os.getenv("OLLAMA_BASE_URL") or None,
+                      num_ctx=int(os.getenv("OLLAMA_NUM_CTX") or 8192), keep_alive="30m")
 
 
-# ---------------------------------------------------------------------------
-# Construction des outils depuis les blocs
-# ---------------------------------------------------------------------------
-
-def _construire_outils(wf: Workflow, blocs_outil: list) -> list:
-    outils = []
-    for bloc in blocs_outil:
-        cfg_raw = bloc.config
-        type_outil = cfg_raw.get("type_outil")
-        fabrique = FABRIQUES.get(type_outil)
-        if fabrique is None:
-            raise ValueError(f"Type d'outil inconnu : {type_outil!r}")
-
-        racine_str = cfg_raw.get("racine", ".")
-        racine = Path(racine_str) if Path(racine_str).is_absolute() else DOSSIER_TRAVAIL / racine_str
-        racine = racine.resolve()
-        racine.mkdir(parents=True, exist_ok=True)
-
-        if type_outil == "excel_tool":
-            config = ExcelConfig(
-                racine=racine,
-                human_in_the_loop=cfg_raw.get("human_in_the_loop", True),
-            )
-        else:
-            config = FsConfig(
-                racine=racine,
-                human_in_the_loop=cfg_raw.get("human_in_the_loop", True),
-                suppression_activee=cfg_raw.get("suppression_activee", False),
-            )
-
-        outils_bloc = fabrique(config)
-        outils.extend(outils_bloc.values())
-
-    return outils
+def reparer_historique(messages: list) -> list:
+    """Les API de LLM refusent un appel d'outil resté sans réponse (exécution annulée
+    ou interrompue par une erreur) : on complète l'historique avant l'envoi."""
+    repondus = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    resultat = []
+    for m in messages:
+        resultat.append(m)
+        if isinstance(m, AIMessage):
+            resultat += [
+                ToolMessage(content="Action annulée, non exécutée.", tool_call_id=a["id"], name=a["name"])
+                for a in m.tool_calls
+                if a["id"] not in repondus
+            ]
+    return resultat
 
 
-# ---------------------------------------------------------------------------
-# Outils d'écriture (nécessitent human-in-the-loop)
-# ---------------------------------------------------------------------------
-
-FONCTIONS_ECRITURE = {
-    "excel_ecrire_cellules",
-    "excel_ajouter_feuille",
-    "excel_creer_classeur",
-    "fs_ecrire_texte",
-    "fs_creer_dossier",
-    "fs_deplacer",
-    "fs_supprimer",
-}
+def appels_en_attente(messages: list) -> list[dict]:
+    """Appels du dernier message du modèle qui n'ont pas encore de réponse, dans l'ordre."""
+    repondus = set()
+    for m in reversed(messages):
+        if isinstance(m, ToolMessage):
+            repondus.add(m.tool_call_id)
+        elif isinstance(m, AIMessage):
+            return [a for a in m.tool_calls if a["id"] not in repondus]
+    return []
 
 
-def _necessite_validation(message: AIMessage) -> bool:
-    """Renvoie True si le message contient un appel à un outil d'écriture."""
-    if not hasattr(message, "tool_calls"):
-        return False
-    for tc in message.tool_calls:
-        if tc.get("name") in FONCTIONS_ECRITURE:
-            return True
-    return False
+def echec(message: ToolMessage) -> bool:
+    return message.status == "error" or str(message.content).startswith("Erreur")
 
 
-# ---------------------------------------------------------------------------
-# Compilation principale
-# ---------------------------------------------------------------------------
+def compiler(wf: Workflow, checkpointer: Any = None, emettre: Emetteur | None = None,
+             journaliser: Journal | None = None):
+    """Construit le graphe exécutable d'un workflow déjà validé."""
+    emettre = emettre or (lambda type_evt, donnees: None)
+    agent = wf.noeud_unique("agent")
+    config: AgentData = agent.config()
 
-def compiler(wf: Workflow, checkpointer: Any = None):
-    """
-    Compile le Workflow en un graphe LangGraph compilé.
-    Renvoie (graphe_compile, config_invocation).
-    """
-    # Trouver les blocs par type
-    blocs_agent = [b for b in wf.blocs if b.type == TypeBloc.agent]
-    blocs_outil = [b for b in wf.blocs if b.type == TypeBloc.outil]
+    outils, bloc_de, a_valider = [], {}, set()
+    for noeud in wf.relies_a(agent.id, poignee="tools"):
+        reglages = noeud.config()
+        for outil in FABRIQUES[noeud.type](reglages, resoudre_racine(reglages.root)):
+            outils.append(outil)
+            bloc_de[outil.name] = noeud.id
+            if reglages.human_review and outil.name in ECRITURES:
+                a_valider.add(outil.name)
 
-    if not blocs_agent:
-        raise ValueError("Le workflow ne contient aucun bloc Agent")
+    modele = creer_modele(config)
+    if outils:
+        modele = modele.bind_tools(outils)
 
-    # On prend le premier bloc Agent (architecture simple)
-    bloc_agent = blocs_agent[0]
-    cfg_agent = ConfigAgent(**bloc_agent.config)
-
-    llm = _construire_llm(cfg_agent)
-    outils = _construire_outils(wf, blocs_outil)
-
-    llm_avec_outils = llm.bind_tools(outils)
-    nœud_outils = ToolNode(outils)
-
-    # -----------------------------------------------------------------------
-    # Nœuds du graphe
-    # -----------------------------------------------------------------------
-
-    def nœud_agent(etat: EtatAgent) -> dict:
-        messages = etat.messages
-        # Injecter le prompt système si absent
-        if messages and not any(
-            getattr(m, "type", None) == "system" for m in messages
-        ):
-            from langchain_core.messages import SystemMessage
-            messages = [SystemMessage(content=cfg_agent.systeme)] + list(messages)
-        reponse = llm_avec_outils.invoke(messages)
+    def appeler_modele(etat: MessagesState) -> dict:
+        emettre("node_start", {"node": agent.id})
+        messages = etat["messages"]
+        tours = 0
+        for m in reversed(messages):
+            if isinstance(m, HumanMessage):
+                break
+            tours += isinstance(m, AIMessage)
+        if tours >= config.max_iterations:
+            return {"messages": [AIMessage(
+                content=f"Arrêt : nombre maximal d'itérations atteint ({config.max_iterations}).")]}
+        reponse = modele.invoke([SystemMessage(config.system_prompt), *reparer_historique(messages)])
         return {"messages": [reponse]}
 
-    def router(etat: EtatAgent) -> str:
-        dernier = etat.messages[-1]
-        if hasattr(dernier, "tool_calls") and dernier.tool_calls:
-            if _necessite_validation(dernier):
-                return "attendre_validation"
-            return "tools"
-        return END
+    def aiguiller(etat: MessagesState) -> Literal["validation", "__end__"]:
+        return "validation" if getattr(etat["messages"][-1], "tool_calls", None) else END
 
-    # -----------------------------------------------------------------------
-    # Construction du graphe
-    # -----------------------------------------------------------------------
+    def valider_ecriture(etat: MessagesState) -> Command[Literal["outils", "modele"]]:
+        restants = appels_en_attente(etat["messages"])
+        appel = restants[0]
+        if appel["name"] not in a_valider:
+            return Command(goto="outils")
+        action = {"name": appel["name"], "args": appel["args"], "node": bloc_de.get(appel["name"])}
+        decision = interrupt({"actions": [action]})  # pause jusqu'à la décision humaine
+        if decision.get("approve") is True:
+            return Command(goto="outils")
+        # Les appels suivants peuvent dépendre de celui-ci : ils sont abandonnés aussi.
+        refus = [ToolMessage(
+            content="Action refusée par l'utilisateur : rien n'a été exécuté. Ne la retente pas sans son accord."
+            if a is appel else "Non exécutée car une action précédente a été refusée.",
+            tool_call_id=a["id"], name=a["name"], status="error") for a in restants]
+        for m in refus:
+            emettre("tool_result", {"id": m.tool_call_id, "name": m.name, "result": m.content,
+                                    "node": bloc_de.get(m.name)})
+        return Command(goto="modele", update={"messages": refus})
 
-    builder = StateGraph(EtatAgent)
-    builder.add_node("agent", nœud_agent)
-    builder.add_node("tools", nœud_outils)
-    builder.add_node("attendre_validation", _nœud_attente)
+    def executer_outil(requete, executer):
+        appel = requete.tool_call
+        noeud = bloc_de.get(appel["name"])
+        emettre("node_start", {"node": noeud})
+        emettre("tool_call", {"id": appel["id"], "name": appel["name"], "args": appel["args"], "node": noeud})
+        debut = time.perf_counter()
+        reponse = executer(requete)
+        duree = round((time.perf_counter() - debut) * 1000, 1)
+        resultat = str(getattr(reponse, "content", reponse))
+        emettre("tool_result", {"id": appel["id"], "name": appel["name"], "result": resultat,
+                                "node": noeud, "duration_ms": duree})
+        if journaliser:
+            journaliser({"function": appel["name"], "args": appel["args"],
+                         "duration_ms": duree, "result": resultat})
+        return reponse
 
-    builder.set_entry_point("agent")
-    builder.add_conditional_edges("agent", router, {
-        "tools": "tools",
-        "attendre_validation": "attendre_validation",
-        END: END,
-    })
-    builder.add_edge("tools", "agent")
-    # Après validation humaine → exécuter les outils
-    builder.add_edge("attendre_validation", "tools")
+    noeud_outils = ToolNode(outils, handle_tool_errors=True, wrap_tool_call=executer_outil)
 
-    if checkpointer is None:
-        checkpointer = MemorySaver()
+    def executer_suivant(etat: MessagesState, config: RunnableConfig) -> dict:
+        appel = appels_en_attente(etat["messages"])[0]
+        reponses = noeud_outils.invoke({"messages": [AIMessage(content="", tool_calls=[appel])]}, config)["messages"]
+        if echec(reponses[-1]):
+            # Les appels suivants supposaient la réussite de celui-ci (ne pas archiver
+            # un classeur dont le classement vient d'échouer) : retour au modèle.
+            reponses += [ToolMessage(content="Non exécutée car l'action précédente a échoué.",
+                                     tool_call_id=a["id"], name=a["name"], status="error")
+                         for a in appels_en_attente(etat["messages"]) if a["id"] != appel["id"]]
+        return {"messages": reponses}
 
-    graphe = builder.compile(
-        checkpointer=checkpointer,
-        interrupt_before=["attendre_validation"],
-    )
+    def apres_outil(etat: MessagesState) -> Literal["validation", "modele"]:
+        return "validation" if appels_en_attente(etat["messages"]) else "modele"
 
-    config_invocation = {
-        "configurable": {"thread_id": wf.id},
-        "recursion_limit": cfg_agent.max_iterations * 3,
-    }
+    graphe = StateGraph(MessagesState)
+    graphe.add_node("modele", appeler_modele)
+    graphe.add_node("validation", valider_ecriture)
+    graphe.add_node("outils", executer_suivant)
+    graphe.add_edge(START, "modele")
+    graphe.add_conditional_edges("modele", aiguiller)
+    graphe.add_conditional_edges("outils", apres_outil)
+    return graphe.compile(checkpointer=checkpointer)
 
-    return graphe, config_invocation
 
-
-def _nœud_attente(etat: EtatAgent) -> dict:
-    """Nœud factice — LangGraph s'arrête avant ce nœud grâce à interrupt_before."""
-    return {}
+def config_execution(wf: Workflow, run_id: str) -> RunnableConfig:
+    """Avec mémoire, la conversation est partagée par workflow ; sinon propre à l'exécution."""
+    config: AgentData = wf.noeud_unique("agent").config()
+    fil = f"workflow:{wf.id}" if config.memory else f"run:{run_id}"
+    return {"configurable": {"thread_id": fil}, "recursion_limit": config.max_iterations * 20 + 10}
