@@ -1,182 +1,111 @@
-"""
-Tool 02 — FsTool
-Opérations sur le système de fichiers local.
-Toutes les écritures passent par la validation humaine si activée.
-"""
+"""Tool02 — système de fichiers, confiné au dossier racine du bloc."""
 from __future__ import annotations
 
 import json
-import logging
-import os
-from pathlib import Path
-from typing import Optional
+from datetime import datetime
 
-from langchain_core.tools import tool
-from pydantic import BaseModel, Field
+from langchain_core.tools import BaseTool, tool
 
-from app.tools.security import chemin_sur, FsConfig
+from app.compiler.schema import FsData
+from app.tools.errors import erreurs_lisibles
+from app.tools.security import chemin_sur, verifier_extension
 
-logger = logging.getLogger(__name__)
-
-EXTENSIONS_AUTORISEES = {".xlsx", ".xls", ".csv", ".txt", ".json", ".md"}
-MAX_LECTURE_OCTETS = 512 * 1024  # 512 Ko
-MAX_LIGNES_RENVOYEES = 300
+MAX_LECTURE_OCTETS = 20 * 1024
+MAX_ENTREES = 500
+ECRITURES = {"fs_ecrire_texte", "fs_creer_dossier", "fs_deplacer", "fs_supprimer"}
 
 
-# ---------------------------------------------------------------------------
-# Schémas
-# ---------------------------------------------------------------------------
+def fabrique_fs(config: FsData, racine) -> list[BaseTool]:
+    base = racine.resolve()
 
-class ListerInput(BaseModel):
-    dossier: str = Field(default=".", description="Dossier à lister (relatif au dossier racine)")
-    filtre: str = Field(default="*", description="Glob, ex: *.xlsx")
+    def resoudre_fichier(chemin: str):
+        cible = chemin_sur(base, chemin)
+        verifier_extension(cible, config.extensions)
+        return cible
 
+    def relatif(chemin) -> str:
+        return chemin.relative_to(base).as_posix()
 
-class LireTexteInput(BaseModel):
-    fichier: str = Field(description="Chemin relatif du fichier à lire")
+    @tool
+    @erreurs_lisibles
+    def fs_lister(dossier: str = ".", motif: str = "*") -> str:
+        """Liste le contenu d'un dossier (noms, tailles, dates). motif : ex. *.xlsx"""
+        cible = chemin_sur(base, dossier)
+        if not cible.is_dir():
+            raise ValueError(f"« {dossier} » n'est pas un dossier")
+        if "/" in motif or "\\" in motif or ".." in motif:
+            raise PermissionError("Le motif ne doit contenir ni séparateur de chemin ni « .. »")
+        entrees = []
+        for p in sorted(cible.glob(motif)):
+            if not p.resolve().is_relative_to(base):
+                continue  # lien symbolique pointant hors du bac à sable
+            infos = p.stat()
+            entrees.append({
+                "nom": relatif(p) + ("/" if p.is_dir() else ""),
+                "taille_octets": None if p.is_dir() else infos.st_size,
+                "modifie": datetime.fromtimestamp(infos.st_mtime).isoformat(timespec="seconds"),
+            })
+        return json.dumps(entrees[:MAX_ENTREES], ensure_ascii=False)
 
-
-class EcrireTexteInput(BaseModel):
-    fichier: str = Field(description="Chemin relatif du fichier à écrire")
-    contenu: str = Field(description="Contenu textuel à écrire")
-
-
-class CreerDossierInput(BaseModel):
-    dossier: str = Field(description="Chemin relatif du dossier à créer")
-
-
-class DeplacerInput(BaseModel):
-    source: str = Field(description="Chemin relatif source")
-    destination: str = Field(description="Chemin relatif destination")
-
-
-class SupprimerInput(BaseModel):
-    fichier: str = Field(description="Chemin relatif du fichier à supprimer")
-
-
-# ---------------------------------------------------------------------------
-# Fabrique
-# ---------------------------------------------------------------------------
-
-def fabrique_fs(config: FsConfig):
-    racine = config.racine
-    suppression_activee = config.suppression_activee
-
-    @tool(args_schema=ListerInput)
-    def fs_lister(dossier: str = ".", filtre: str = "*") -> str:
-        """Liste les fichiers d'un dossier avec leur taille et date de modification."""
-        try:
-            path = chemin_sur(racine, dossier)
-            if not path.is_dir():
-                return f"ERREUR: '{dossier}' n'est pas un dossier."
-            entrees = []
-            for p in sorted(path.glob(filtre)):
-                if p.is_file():
-                    stat = p.stat()
-                    entrees.append({
-                        "nom": p.name,
-                        "chemin": str(p.relative_to(racine)),
-                        "taille_octets": stat.st_size,
-                        "modifie": str(p.stat().st_mtime),
-                    })
-            return json.dumps(entrees, ensure_ascii=False)
-        except PermissionError as e:
-            return f"ERREUR_SECURITE: {e}"
-        except Exception as e:
-            logger.exception("fs_lister")
-            return f"ERREUR: {e}"
-
-    @tool(args_schema=LireTexteInput)
+    @tool
+    @erreurs_lisibles
     def fs_lire_texte(fichier: str) -> str:
-        """Lit le contenu textuel d'un fichier (limité à 512 Ko et 300 lignes)."""
-        try:
-            path = chemin_sur(racine, fichier)
-            if path.suffix.lower() not in EXTENSIONS_AUTORISEES:
-                return f"ERREUR: Extension '{path.suffix}' non autorisée pour la lecture texte."
-            taille = path.stat().st_size
-            if taille > MAX_LECTURE_OCTETS:
-                return f"ERREUR: Fichier trop volumineux ({taille} octets > {MAX_LECTURE_OCTETS})."
-            lignes = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if len(lignes) > MAX_LIGNES_RENVOYEES:
-                lignes = lignes[:MAX_LIGNES_RENVOYEES]
-                lignes.append(f"[TRONQUÉ — {len(lignes)} premières lignes sur {len(lignes)} total]")
-            return "\n".join(lignes)
-        except PermissionError as e:
-            return f"ERREUR_SECURITE: {e}"
-        except FileNotFoundError:
-            return f"ERREUR: Fichier introuvable — {fichier}"
-        except Exception as e:
-            logger.exception("fs_lire_texte")
-            return f"ERREUR: {e}"
+        """Lit un fichier texte (contenu limité à 20 Ko)."""
+        cible = resoudre_fichier(fichier)
+        with cible.open("rb") as flux:
+            brut = flux.read(MAX_LECTURE_OCTETS + 1)
+        if b"\x00" in brut:
+            raise ValueError("Fichier binaire : utiliser les outils Excel pour les .xlsx")
+        texte = brut[:MAX_LECTURE_OCTETS].decode("utf-8", errors="replace")
+        if len(brut) > MAX_LECTURE_OCTETS:
+            texte += "\n[Contenu tronqué à 20 Ko]"
+        return texte
 
-    @tool(args_schema=EcrireTexteInput)
+    @tool
+    @erreurs_lisibles
     def fs_ecrire_texte(fichier: str, contenu: str) -> str:
-        """Écrit du texte dans un fichier (crée les dossiers parents si nécessaire)."""
-        try:
-            path = chemin_sur(racine, fichier)
-            if path.suffix.lower() not in EXTENSIONS_AUTORISEES:
-                return f"ERREUR: Extension '{path.suffix}' non autorisée pour l'écriture."
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(contenu, encoding="utf-8")
-            return json.dumps({"fichier_ecrit": str(path.relative_to(racine)), "octets": len(contenu.encode())}, ensure_ascii=False)
-        except PermissionError as e:
-            return f"ERREUR_SECURITE: {e}"
-        except Exception as e:
-            logger.exception("fs_ecrire_texte")
-            return f"ERREUR: {e}"
+        """Écrit un fichier texte (remplace le contenu existant)."""
+        cible = resoudre_fichier(fichier)
+        cible.parent.mkdir(parents=True, exist_ok=True)
+        cible.write_text(contenu, encoding="utf-8")
+        return f"Fichier écrit : {relatif(cible)}"
 
-    @tool(args_schema=CreerDossierInput)
+    @tool
+    @erreurs_lisibles
     def fs_creer_dossier(dossier: str) -> str:
-        """Crée un dossier (et ses parents) s'il n'existe pas déjà."""
-        try:
-            path = chemin_sur(racine, dossier)
-            path.mkdir(parents=True, exist_ok=True)
-            return json.dumps({"dossier_cree": str(path.relative_to(racine))}, ensure_ascii=False)
-        except PermissionError as e:
-            return f"ERREUR_SECURITE: {e}"
-        except Exception as e:
-            logger.exception("fs_creer_dossier")
-            return f"ERREUR: {e}"
+        """Crée un dossier et ses parents."""
+        cible = chemin_sur(base, dossier)
+        cible.mkdir(parents=True, exist_ok=True)
+        return f"Dossier prêt : {relatif(cible)}"
 
-    @tool(args_schema=DeplacerInput)
+    @tool
+    @erreurs_lisibles
     def fs_deplacer(source: str, destination: str) -> str:
-        """Déplace ou renomme un fichier dans le dossier de travail."""
-        try:
-            src = chemin_sur(racine, source)
-            dst = chemin_sur(racine, destination)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            src.rename(dst)
-            return json.dumps({"deplace": source, "vers": str(dst.relative_to(racine))}, ensure_ascii=False)
-        except PermissionError as e:
-            return f"ERREUR_SECURITE: {e}"
-        except FileNotFoundError:
-            return f"ERREUR: Fichier source introuvable — {source}"
-        except Exception as e:
-            logger.exception("fs_deplacer")
-            return f"ERREUR: {e}"
+        """Déplace ou renomme un fichier. Si la destination est un dossier existant,
+        le fichier y est placé. N'écrase jamais un fichier."""
+        origine = resoudre_fichier(source)
+        if not origine.is_file():
+            raise ValueError(f"Fichier source introuvable : {source}")
+        cible = chemin_sur(base, destination)
+        if cible.is_dir():
+            cible = cible / origine.name
+        verifier_extension(cible, config.extensions)
+        if cible.exists():
+            raise ValueError(f"La destination existe déjà : {relatif(cible)}")
+        cible.parent.mkdir(parents=True, exist_ok=True)
+        origine.rename(cible)
+        return f"Fichier déplacé : {source} -> {relatif(cible)}"
 
-    @tool(args_schema=SupprimerInput)
+    @tool
+    @erreurs_lisibles
     def fs_supprimer(fichier: str) -> str:
-        """Supprime un fichier. Désactivée par défaut, nécessite suppression_activee=true dans la config."""
-        if not suppression_activee:
-            return "ERREUR: La suppression est désactivée pour ce bloc. Activez suppression_activee dans la configuration."
-        try:
-            path = chemin_sur(racine, fichier)
-            path.unlink()
-            return json.dumps({"supprime": fichier}, ensure_ascii=False)
-        except PermissionError as e:
-            return f"ERREUR_SECURITE: {e}"
-        except FileNotFoundError:
-            return f"ERREUR: Fichier introuvable — {fichier}"
-        except Exception as e:
-            logger.exception("fs_supprimer")
-            return f"ERREUR: {e}"
+        """Supprime définitivement un fichier."""
+        resoudre_fichier(fichier).unlink()
+        return f"Fichier supprimé : {fichier}"
 
-    return {
-        "fs_lister": fs_lister,
-        "fs_lire_texte": fs_lire_texte,
-        "fs_ecrire_texte": fs_ecrire_texte,
-        "fs_creer_dossier": fs_creer_dossier,
-        "fs_deplacer": fs_deplacer,
-        "fs_supprimer": fs_supprimer,
-    }
+    outils: list[BaseTool] = [fs_lister, fs_lire_texte]
+    if config.allow_write:
+        outils += [fs_ecrire_texte, fs_creer_dossier, fs_deplacer]
+    if config.allow_delete:
+        outils.append(fs_supprimer)
+    return outils

@@ -1,103 +1,53 @@
-"""Tests unitaires — ExcelTool."""
 import json
+
+import openpyxl
 import pytest
-from pathlib import Path
 
+from app.compiler.schema import ExcelData
 from app.tools.excel_tool import fabrique_excel
-from app.tools.security import ExcelConfig
 
 
 @pytest.fixture
-def config(tmp_path):
-    return ExcelConfig(racine=tmp_path, human_in_the_loop=False)
-
-
-@pytest.fixture
-def outils(config):
-    return fabrique_excel(config)
-
-
-@pytest.fixture
-def classeur_simple(config):
-    """Crée un classeur minimal pour les tests."""
-    import openpyxl
-    path = config.racine / "test.xlsx"
+def outils(tmp_path):
     wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Feuille1"
-    ws.append(["Matricule", "CC", "Examen"])
-    ws.append(["ISI-001", 13, 14.5])
-    ws.append(["ISI-002", 10, 12])
-    wb.save(path)
-    return "test.xlsx"
+    wb.active.title = "Notes"
+    wb.active.append(["Matricule", "CC"])
+    wb.active.append(["ISI-001", 13])
+    wb.save(tmp_path / "n.xlsx")
+    return {o.name: o for o in fabrique_excel(ExcelData(root="x", allow_write=True), tmp_path)}
 
 
-def test_lister_feuilles(outils, classeur_simple):
-    result = outils["excel_lister_feuilles"].invoke({"fichier": classeur_simple})
-    data = json.loads(result)
-    assert len(data) == 1
-    assert data[0]["feuille"] == "Feuille1"
-    assert data[0]["lignes"] == 3
+def test_lecture(outils):
+    assert json.loads(outils["excel_lister_feuilles"].invoke({"fichier": "n.xlsx"}))[0]["lignes"] == 2
+    lu = outils["excel_lire_plage"].invoke({"fichier": "n.xlsx", "feuille": "Notes", "plage": "A1:B2"})
+    assert json.loads(lu) == [["Matricule", "CC"], ["ISI-001", 13]]
 
 
-def test_lire_plage(outils, classeur_simple):
-    result = outils["excel_lire_plage"].invoke({
-        "fichier": classeur_simple,
-        "feuille": "Feuille1",
-        "plage": "A1:C3",
-    })
-    data = json.loads(result)
-    assert data[0] == ["Matricule", "CC", "Examen"]
-    assert data[1][0] == "ISI-001"
-    assert data[1][1] == 13
+def test_lecture_d_une_seule_cellule(outils):
+    lu = outils["excel_lire_plage"].invoke({"fichier": "n.xlsx", "feuille": "Notes", "plage": "B2"})
+    assert json.loads(lu) == [[13]]
 
 
-def test_lire_feuille_inexistante(outils, classeur_simple):
-    result = outils["excel_lire_plage"].invoke({
-        "fichier": classeur_simple,
-        "feuille": "Inexistante",
-        "plage": "A1:C3",
-    })
-    assert "ERREUR" in result
+def test_feuille_inconnue(outils):
+    lu = outils["excel_lire_plage"].invoke({"fichier": "n.xlsx", "feuille": "Maths2", "plage": "A1:B2"})
+    assert "Feuille inconnue : Maths2" in lu
 
 
-def test_ecrire_cellules(outils, classeur_simple):
-    result = outils["excel_ecrire_cellules"].invoke({
-        "fichier": classeur_simple,
-        "feuille": "Feuille1",
-        "cellules": {"D1": "Moyenne", "D2": 13.9, "D3": 11.2},
-    })
-    data = json.loads(result)
-    assert "D1" in data["ecrites"]
+def test_ecriture_et_creation(outils, tmp_path):
+    outils["excel_ecrire_cellules"].invoke({"fichier": "n.xlsx", "feuille": "Notes", "cellules": {"C2": 14.5}})
+    outils["excel_ajouter_feuille"].invoke({"fichier": "n.xlsx", "nom": "Bilan", "en_tetes": ["Rang"]})
+    wb = openpyxl.load_workbook(tmp_path / "n.xlsx")
+    assert wb["Notes"]["C2"].value == 14.5 and "Bilan" in wb.sheetnames
+    demande = {"fichier": "r.xlsx", "feuilles": [{"nom": "R", "en_tetes": ["A"], "lignes": [[1]]}]}
+    assert "créé" in outils["excel_creer_classeur"].invoke(demande)
+    assert "existe déjà" in outils["excel_creer_classeur"].invoke(demande)
 
 
-def test_ajouter_feuille(outils, classeur_simple):
-    result = outils["excel_ajouter_feuille"].invoke({
-        "fichier": classeur_simple,
-        "nom": "Résultats",
-        "en_tetes": ["Matricule", "Moyenne", "Mention"],
-    })
-    data = json.loads(result)
-    assert data["feuille_creee"] == "Résultats"
-
-    # Vérifier qu'elle est listée
-    res2 = json.loads(outils["excel_lister_feuilles"].invoke({"fichier": classeur_simple}))
-    noms = [f["feuille"] for f in res2]
-    assert "Résultats" in noms
+@pytest.mark.parametrize("fichier", ["../n.xlsx", "/n.xlsx", "n.txt"])
+def test_chemins_refuses(outils, fichier):
+    assert "Erreur de sécurité" in outils["excel_lister_feuilles"].invoke({"fichier": fichier})
 
 
-def test_creer_classeur(outils, tmp_path):
-    result = outils["excel_creer_classeur"].invoke({
-        "fichier": "nouveau.xlsx",
-        "feuilles": [
-            {"nom": "Notes", "en_tetes": ["Matricule", "Moyenne"], "lignes": [["ISI-001", 14.1]]},
-        ],
-    })
-    data = json.loads(result)
-    assert "nouveau.xlsx" in data["fichier_cree"]
-    assert (tmp_path / "nouveau.xlsx").exists()
-
-
-def test_traversee_refusee(outils):
-    result = outils["excel_lister_feuilles"].invoke({"fichier": "../secret.xlsx"})
-    assert "ERREUR_SECURITE" in result
+def test_lecture_seule_par_defaut(tmp_path):
+    noms = [o.name for o in fabrique_excel(ExcelData(root="x"), tmp_path)]
+    assert noms == ["excel_lister_feuilles", "excel_lire_plage"]

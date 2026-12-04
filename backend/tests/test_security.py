@@ -1,34 +1,34 @@
-"""Tests unitaires — sécurité des chemins."""
+"""Tentatives de sortie du bac à sable."""
 import pytest
-from pathlib import Path
+
 from app.tools.security import chemin_sur
 
 
-@pytest.fixture
-def racine(tmp_path):
-    return tmp_path
+def test_chemin_normal(tmp_path):
+    assert chemin_sur(tmp_path, "a/b.txt") == tmp_path.resolve() / "a" / "b.txt"
 
 
-def test_chemin_simple(racine):
-    p = chemin_sur(racine, "notes.xlsx")
-    assert p == racine / "notes.xlsx"
-
-
-def test_chemin_sous_dossier(racine):
-    p = chemin_sur(racine, "archives/old.xlsx")
-    assert p.parent == racine / "archives"
-
-
-def test_traversee_refusee(racine):
+@pytest.mark.parametrize("malveillant", [
+    "../secret.txt", "a/../../secret.txt", "..\\secret.txt", "/etc/passwd",
+    "\\Windows\\win.ini", "C:\\Windows\\win.ini", "C:secret.txt", "\\\\serveur\\partage\\x",
+])
+def test_chemin_malveillant(tmp_path, malveillant):
     with pytest.raises(PermissionError):
-        chemin_sur(racine, "../secret.txt")
+        chemin_sur(tmp_path / "racine", malveillant)
 
 
-def test_chemin_absolu_refuse(racine):
+def test_dossier_voisin_de_meme_prefixe(tmp_path):
+    (tmp_path / "data-secret").mkdir()
     with pytest.raises(PermissionError):
-        chemin_sur(racine, "/etc/passwd")
+        chemin_sur(tmp_path / "data", "../data-secret/x.txt")
 
 
-def test_double_traversee_refusee(racine):
+def test_lien_symbolique_sortant(tmp_path):
+    (tmp_path / "racine").mkdir()
+    (tmp_path / "dehors").mkdir()
+    try:
+        (tmp_path / "racine" / "lien").symlink_to(tmp_path / "dehors", target_is_directory=True)
+    except OSError:
+        pytest.skip("Liens symboliques non autorisés sur ce poste")
     with pytest.raises(PermissionError):
-        chemin_sur(racine, "sous/../../../etc/passwd")
+        chemin_sur(tmp_path / "racine", "lien/x.txt")
