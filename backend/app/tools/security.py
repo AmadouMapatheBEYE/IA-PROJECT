@@ -1,44 +1,30 @@
-"""
-Sécurité commune aux tools.
-- chemin_sur() : résout et vérifie que le chemin reste sous la racine
-- Modèles de config pour ExcelTool et FsTool
-"""
+"""Sécurité commune aux outils : résolution des chemins dans le bac à sable."""
 from __future__ import annotations
 
-from pathlib import Path
-from pydantic import BaseModel, Field
-
-
-class ExcelConfig(BaseModel):
-    racine: Path = Field(description="Dossier racine absolu autorisé pour les fichiers Excel")
-    human_in_the_loop: bool = Field(default=True, description="Demande confirmation avant toute écriture")
-
-
-class FsConfig(BaseModel):
-    racine: Path = Field(description="Dossier racine absolu autorisé pour les opérations FS")
-    extensions_autorisees: list[str] = Field(
-        default_factory=lambda: [".xlsx", ".xls", ".csv", ".txt", ".json", ".md"]
-    )
-    suppression_activee: bool = Field(default=False)
-    human_in_the_loop: bool = Field(default=True)
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 def chemin_sur(racine: Path, relatif: str) -> Path:
     """
-    Résout `relatif` par rapport à `racine` et lève PermissionError
-    si le chemin résultant sort de la racine (traversée de répertoire).
-    Refuse également les chemins absolus.
+    Résout `relatif` sous `racine`. Refuse les chemins absolus (Unix ou Windows),
+    les lettres de lecteur et tout chemin qui sort de la racine après résolution
+    (« .. », liens symboliques).
     """
-    if Path(relatif).is_absolute():
-        raise PermissionError(f"Les chemins absolus sont refusés : {relatif!r}")
+    texte = str(relatif)
+    windows = PureWindowsPath(texte)
+    if PurePosixPath(texte).is_absolute() or windows.drive or windows.root:
+        raise PermissionError(f"Chemin absolu refusé : {relatif}")
 
-    resolu = (racine / relatif).resolve()
+    base = Path(racine).resolve()
+    cible = (base / texte.replace("\\", "/")).resolve()
+    if not cible.is_relative_to(base):
+        raise PermissionError(f"Chemin hors du dossier autorisé : {relatif}")
+    return cible
 
-    try:
-        resolu.relative_to(racine.resolve())
-    except ValueError:
+
+def verifier_extension(chemin: Path, autorisees: list[str]) -> None:
+    permises = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in autorisees}
+    if chemin.suffix.lower() not in permises:
         raise PermissionError(
-            f"Traversée de répertoire refusée : {relatif!r} sort de {racine}"
+            f"Extension « {chemin.suffix or '(aucune)'} » non autorisée. Permises : {sorted(permises)}"
         )
-
-    return resolu

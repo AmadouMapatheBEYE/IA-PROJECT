@@ -1,88 +1,58 @@
-"""Tests unitaires — FsTool."""
 import json
+
 import pytest
-from pathlib import Path
 
+from app.compiler.schema import FsData
 from app.tools.fs_tool import fabrique_fs
-from app.tools.security import FsConfig
+
+
+def creer(racine, **reglages):
+    return {o.name: o for o in fabrique_fs(FsData(root="x", **reglages), racine)}
 
 
 @pytest.fixture
-def config(tmp_path):
-    return FsConfig(racine=tmp_path, suppression_activee=True, human_in_the_loop=False)
+def racine(tmp_path):
+    dossier = tmp_path / "racine"
+    dossier.mkdir()
+    (tmp_path / "secret.txt").write_text("secret")
+    (dossier / "a.txt").write_text("bonjour", encoding="utf-8")
+    return dossier
 
 
-@pytest.fixture
-def outils(config):
-    return fabrique_fs(config)
+def test_lister_et_lire(racine):
+    outils = creer(racine)
+    assert json.loads(outils["fs_lister"].invoke({}))[0]["nom"] == "a.txt"
+    assert outils["fs_lire_texte"].invoke({"fichier": "a.txt"}) == "bonjour"
 
 
-@pytest.fixture
-def fichier_texte(config):
-    p = config.racine / "rapport.txt"
-    p.write_text("Ligne 1\nLigne 2\nLigne 3", encoding="utf-8")
-    return "rapport.txt"
+def test_motif_ne_sort_pas_du_bac_a_sable(racine):
+    resultat = creer(racine)["fs_lister"].invoke({"dossier": ".", "motif": "../*"})
+    assert "Erreur de sécurité" in resultat and "secret" not in resultat
 
 
-def test_lister_vide(outils):
-    result = outils["fs_lister"].invoke({"dossier": ".", "filtre": "*.xlsx"})
-    data = json.loads(result)
-    assert isinstance(data, list)
+def test_lecture_tronquee_a_20_ko(racine):
+    (racine / "gros.txt").write_text("x" * 50_000)
+    assert len(creer(racine)["fs_lire_texte"].invoke({"fichier": "gros.txt"})) < 21_000
 
 
-def test_lire_texte(outils, fichier_texte):
-    result = outils["fs_lire_texte"].invoke({"fichier": fichier_texte})
-    assert "Ligne 1" in result
-    assert "Ligne 3" in result
+def test_ecrire_et_ranger(racine):
+    outils = creer(racine, allow_write=True)
+    outils["fs_ecrire_texte"].invoke({"fichier": "b.txt", "contenu": "x"})
+    outils["fs_creer_dossier"].invoke({"dossier": "archives"})
+    outils["fs_deplacer"].invoke({"source": "a.txt", "destination": "archives"})
+    assert (racine / "archives" / "a.txt").is_file()
+    refus = outils["fs_deplacer"].invoke({"source": "b.txt", "destination": "archives/a.txt"})
+    assert "existe déjà" in refus and (racine / "b.txt").exists()
 
 
-def test_lire_fichier_inexistant(outils):
-    result = outils["fs_lire_texte"].invoke({"fichier": "fantome.txt"})
-    assert "ERREUR" in result
+def test_extensions(racine):
+    outils = creer(racine, allow_write=True)
+    assert "Erreur de sécurité" in outils["fs_ecrire_texte"].invoke({"fichier": "x.py", "contenu": ""})
+    assert "Erreur de sécurité" in outils["fs_deplacer"].invoke({"source": "a.txt", "destination": "a.exe"})
 
 
-def test_ecrire_texte(outils, config):
-    result = outils["fs_ecrire_texte"].invoke({
-        "fichier": "sortie.txt",
-        "contenu": "Résultats de l'analyse\n42 étudiants",
-    })
-    data = json.loads(result)
-    assert "sortie.txt" in data["fichier_ecrit"]
-    assert (config.racine / "sortie.txt").exists()
-
-
-def test_creer_dossier(outils, config):
-    result = outils["fs_creer_dossier"].invoke({"dossier": "archives/2027"})
-    data = json.loads(result)
-    assert (config.racine / "archives" / "2027").is_dir()
-
-
-def test_deplacer(outils, config, fichier_texte):
-    result = outils["fs_deplacer"].invoke({
-        "source": fichier_texte,
-        "destination": "archives/rapport.txt",
-    })
-    data = json.loads(result)
-    assert not (config.racine / fichier_texte).exists()
-    assert (config.racine / "archives" / "rapport.txt").exists()
-
-
-def test_supprimer_active(outils, config, fichier_texte):
-    result = outils["fs_supprimer"].invoke({"fichier": fichier_texte})
-    data = json.loads(result)
-    assert not (config.racine / fichier_texte).exists()
-
-
-def test_supprimer_desactive(config, tmp_path):
-    cfg = FsConfig(racine=tmp_path, suppression_activee=False)
-    outils = fabrique_fs(cfg)
-    p = tmp_path / "test.txt"
-    p.write_text("contenu")
-    result = outils["fs_supprimer"].invoke({"fichier": "test.txt"})
-    assert "ERREUR" in result
-    assert p.exists()
-
-
-def test_traversee_refusee(outils):
-    result = outils["fs_lire_texte"].invoke({"fichier": "../../etc/passwd"})
-    assert "ERREUR_SECURITE" in result
+def test_droits(racine):
+    assert set(creer(racine)) == {"fs_lister", "fs_lire_texte"}
+    assert "fs_supprimer" not in creer(racine, allow_write=True)
+    creer(racine, allow_delete=True)["fs_supprimer"].invoke({"fichier": "a.txt"})
+    assert not (racine / "a.txt").exists()
