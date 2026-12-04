@@ -1,217 +1,180 @@
-import { useState, useRef, useEffect } from 'react'
-import { useWorkflowStore } from '../store/workflowStore'
-import { api } from '../api/client'
-import type { Evenement } from '../types/workflow'
+import { useEffect, useRef, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { api, messageErreur, sauvegarder, suivre } from '../api/client'
+import { useStore } from '../store/workflowStore'
+import type { Evenement, ResumeRun } from '../types/workflow'
+
+const STATUTS = { running: '⏳ en cours', waiting: '⚠️ à valider', done: '✅ terminée', error: '❌ erreur', cancelled: '🚫 annulée' }
 
 export function ChatPanel() {
-  const {
-    workflowId,
-    runId, setRunId,
-    evenements, addEvenement,
-    enCours, setEnCours,
-    interrupted, setInterrupted,
-    pendingToolCalls,
-    resetRun,
-    toWorkflow,
-  } = useWorkflowStore()
-
+  const { workflowId, nodes, runId, statut, evenements, nouvelleTrace, recevoir, exporter, notifier } = useStore()
   const [message, setMessage] = useState('')
-  const [errValidation, setErrValidation] = useState<string[]>([])
+  const [onglet, setOnglet] = useState<'chat' | 'historique'>('chat')
+  const [historique, setHistorique] = useState<ResumeRun[]>([])
+  const [question, setQuestion] = useState('')
+  const [envoi, setEnvoi] = useState(false)
   const bas = useRef<HTMLDivElement>(null)
 
+  const accueil = nodes.find((n) => n.type === 'input')?.data.welcome_message as string | undefined
+  const format = (nodes.find((n) => n.type === 'output')?.data.format as string | undefined) ?? 'markdown'
+  const occupe = envoi || statut === 'running'
+
+  // Un seul flux ouvert, fermé quand on change d'exécution.
+  useEffect(() => (runId ? suivre(runId, recevoir) : undefined), [runId, recevoir])
+  useEffect(() => { bas.current?.scrollIntoView({ block: 'nearest' }) }, [evenements.length])
   useEffect(() => {
-    bas.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [evenements])
+    if (onglet !== 'historique') return
+    if (!workflowId) setHistorique([])
+    else api.historique(workflowId).then(setHistorique).catch((e) => notifier(messageErreur(e)))
+  }, [onglet, workflowId, statut, notifier])
 
-  const validerEtLancer = async () => {
-    if (!workflowId || enCours) return
-    setErrValidation([])
-
-    // Sauvegarder d'abord
-    await api.enregistrerWorkflow(workflowId, toWorkflow())
-
-    // Valider
-    const { valide, erreurs } = await api.validerWorkflow(workflowId)
-    if (!valide) {
-      setErrValidation(erreurs.map((e) => e.message))
-      return
+  const lancer = async () => {
+    const texte = message.trim()
+    if (!texte || occupe) return
+    setEnvoi(true)
+    try {
+      const id = await sauvegarder(exporter())
+      useStore.setState({ workflowId: id })
+      const { valid, errors } = await api.valider(id)
+      useStore.setState({ erreurs: errors })
+      if (!valid) return
+      nouvelleTrace(await api.lancer(id, texte))
+      setQuestion(texte)
+      setMessage('')
+      setOnglet('chat')
+    } catch (e) {
+      notifier(messageErreur(e))
+    } finally {
+      setEnvoi(false)
     }
-
-    resetRun()
-    setEnCours(true)
-
-    const { run_id } = await api.lancerExecution(workflowId, message || 'Lance le workflow')
-    setRunId(run_id)
-    setMessage('')
-
-    api.streamEvenements(
-      run_id,
-      (evt: Evenement) => {
-        addEvenement(evt)
-        if (evt.type === 'interrupt') {
-          const calls = (evt.donnees.tool_calls as Array<{ nom: string; args: unknown }>) ?? []
-          setInterrupted(true, calls)
-          setEnCours(false)
-        }
-      },
-      () => setEnCours(false),
-    )
   }
+
+  const rouvrir = (run: ResumeRun) => {
+    if (run.run_id !== runId) nouvelleTrace(run.run_id)
+    setQuestion(run.message)
+    setOnglet('chat')
+  }
+
+  const attente = statut === 'waiting' ? [...evenements].reverse().find((e) => e.type === 'interrupt') : undefined
+
+  return (
+    <aside className="flex flex-col h-full bg-gray-50 border-l border-gray-200 w-96 shrink-0">
+      <div className="flex items-center bg-white border-b border-gray-200 text-sm">
+        {(['chat', 'historique'] as const).map((o) => (
+          <button key={o} onClick={() => setOnglet(o)}
+            className={`px-4 py-2 capitalize ${onglet === o ? 'border-b-2 border-indigo-600 font-semibold' : 'text-gray-500'}`}>
+            {o}
+          </button>
+        ))}
+        {statut && <span className="ml-auto mr-3 text-xs text-gray-500">{STATUTS[statut]}</span>}
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-2">
+        {onglet === 'historique' ? (
+          <>
+            {historique.length === 0 && <p className="text-xs text-gray-400">Aucune exécution pour ce workflow.</p>}
+            {historique.map((r) => (
+              <button key={r.run_id} onClick={() => rouvrir(r)}
+                className="w-full text-left bg-white border border-gray-200 rounded p-2 text-xs hover:border-indigo-400">
+                <div className="flex justify-between text-gray-500">
+                  <span>{new Date(r.created_at).toLocaleString('fr-FR')}</span><span>{STATUTS[r.status]}</span>
+                </div>
+                <div className="truncate text-gray-800">{r.message}</div>
+              </button>
+            ))}
+          </>
+        ) : (
+          <>
+            {accueil && <div className="rounded-lg p-2 text-xs bg-white border border-gray-200">🤖 {accueil}</div>}
+            {question && runId && <div className="rounded-lg p-2 text-xs bg-indigo-600 text-white ml-8 whitespace-pre-wrap">{question}</div>}
+            {evenements.map((evt) => <Bulle key={evt.id} evt={evt} format={format} />)}
+            {statut === 'running' && <div className="text-xs text-indigo-500 animate-pulse">⏳ En cours…</div>}
+            <div ref={bas} />
+          </>
+        )}
+      </div>
+
+      {attente && runId && <Validation key={attente.id} runId={runId} evt={attente} />}
+
+      <div className="p-3 border-t border-gray-200 bg-white flex gap-2 items-end">
+        <textarea rows={2} value={message} onChange={(e) => setMessage(e.target.value)} disabled={occupe}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); lancer() } }}
+          placeholder="Votre demande à l’agent…"
+          className="flex-1 text-sm border border-gray-300 rounded px-2 py-1.5 resize-none focus:outline-none focus:ring-1 focus:ring-indigo-400" />
+        <button onClick={lancer} disabled={occupe || !message.trim()} aria-label="Lancer l’agent"
+          className="bg-indigo-600 text-white text-sm px-3 py-2 rounded hover:bg-indigo-700 disabled:opacity-50">▶</button>
+      </div>
+    </aside>
+  )
+}
+
+function Validation({ runId, evt }: { runId: string; evt: Evenement }) {
+  const notifier = useStore((s) => s.notifier)
+  const [envoi, setEnvoi] = useState(false)
+  const actions = evt.data.actions as Array<{ name: string; args: unknown }>
 
   const decider = async (approuver: boolean) => {
-    if (!runId) return
-    setInterrupted(false)
-    setEnCours(true)
-    await api.decision(runId, approuver)
+    setEnvoi(true)
+    try { await api.decider(runId, approuver) } catch (e) { notifier(messageErreur(e)); setEnvoi(false) }
   }
 
   return (
-    <div className="flex flex-col h-full bg-gray-50 border-l border-gray-200 w-80">
-      <div className="p-3 border-b border-gray-200 bg-white">
-        <h2 className="font-semibold text-sm text-gray-700">💬 Chat & Exécution</h2>
+    <div className="p-3 bg-amber-50 border-t border-amber-300 max-h-[45%] flex flex-col">
+      <p className="text-xs font-semibold text-amber-800 mb-1">⚠️ Validation requise avant écriture</p>
+      <div className="overflow-y-auto">
+        {actions.map((a, i) => <Appel key={i} nom={a.name} args={a.args} />)}
       </div>
-
-      {/* Flux d'événements */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-2">
-        {evenements.length === 0 && (
-          <p className="text-xs text-gray-400 text-center mt-8">
-            Lancez une exécution pour voir la trace ici.
-          </p>
-        )}
-        {evenements.map((evt) => (
-          <EvenementBulle key={evt.id} evt={evt} />
-        ))}
-        {enCours && (
-          <div className="text-xs text-indigo-500 animate-pulse">⏳ En cours…</div>
-        )}
-        <div ref={bas} />
-      </div>
-
-      {/* Validation humaine */}
-      {interrupted && (
-        <div className="p-3 bg-amber-50 border-t border-amber-200">
-          <p className="text-xs font-semibold text-amber-700 mb-1">
-            ⚠️ Validation requise avant écriture
-          </p>
-          {pendingToolCalls.map((tc, i) => (
-            <div key={i} className="text-xs text-gray-600 mb-1">
-              <span className="font-mono font-semibold">{tc.nom}</span>
-              <pre className="bg-white rounded p-1 mt-0.5 overflow-x-auto text-gray-500">
-                {JSON.stringify(tc.args, null, 2)}
-              </pre>
-            </div>
-          ))}
-          <div className="flex gap-2 mt-2">
-            <button
-              onClick={() => decider(true)}
-              className="flex-1 bg-green-600 text-white text-xs py-1.5 rounded hover:bg-green-700"
-            >
-              ✅ Approuver
-            </button>
-            <button
-              onClick={() => decider(false)}
-              className="flex-1 bg-red-500 text-white text-xs py-1.5 rounded hover:bg-red-600"
-            >
-              ❌ Refuser
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Erreurs de validation */}
-      {errValidation.length > 0 && (
-        <div className="p-3 bg-red-50 border-t border-red-200">
-          {errValidation.map((e, i) => (
-            <p key={i} className="text-xs text-red-600">{e}</p>
-          ))}
-        </div>
-      )}
-
-      {/* Zone de saisie */}
-      <div className="p-3 border-t border-gray-200 bg-white flex gap-2">
-        <input
-          className="flex-1 text-sm border border-gray-300 rounded px-2 py-1.5
-                     focus:outline-none focus:ring-1 focus:ring-indigo-400"
-          placeholder="Message…"
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && validerEtLancer()}
-          disabled={enCours || !workflowId}
-        />
-        <button
-          onClick={validerEtLancer}
-          disabled={enCours || !workflowId}
-          className="bg-indigo-600 text-white text-sm px-3 rounded hover:bg-indigo-700
-                     disabled:opacity-50 transition-colors"
-        >
-          ▶
-        </button>
+      <div className="flex gap-2 mt-2">
+        <button disabled={envoi} onClick={() => decider(true)} className="flex-1 bg-green-600 text-white text-xs py-1.5 rounded disabled:opacity-50">✅ Approuver</button>
+        <button disabled={envoi} onClick={() => decider(false)} className="flex-1 bg-red-600 text-white text-xs py-1.5 rounded disabled:opacity-50">❌ Refuser</button>
       </div>
     </div>
   )
 }
 
-function EvenementBulle({ evt }: { evt: Evenement }) {
-  const styles: Record<string, string> = {
-    message: 'bg-white border border-gray-200 text-gray-700',
-    tool_call: 'bg-amber-50 border border-amber-200 text-amber-800',
-    tool_result: 'bg-green-50 border border-green-200 text-green-800',
-    interrupt: 'bg-orange-50 border border-orange-300 text-orange-700',
-    fin: 'bg-indigo-50 border border-indigo-200 text-indigo-700',
-    erreur: 'bg-red-50 border border-red-200 text-red-700',
-  }
-
-  const icones: Record<string, string> = {
-    message: '🤖',
-    tool_call: '🔧',
-    tool_result: '✅',
-    interrupt: '⚠️',
-    fin: '🏁',
-    erreur: '❌',
-  }
-
-  const cls = styles[evt.type] ?? 'bg-gray-100 text-gray-600'
-
+function Appel({ nom, args }: { nom: string; args: unknown }) {
   return (
-    <div className={`rounded-lg p-2 text-xs ${cls}`}>
-      <div className="font-semibold mb-0.5">
-        {icones[evt.type] ?? '•'} {evt.type}
-        <span className="ml-2 font-normal text-gray-400">{new Date(evt.ts).toLocaleTimeString()}</span>
-      </div>
-      <EvenementContenu evt={evt} />
+    <div className="mb-1">
+      <span className="font-mono font-semibold text-xs">{nom}</span>
+      <pre className="bg-white/70 rounded p-1 text-[11px] overflow-auto max-h-40">{JSON.stringify(args, null, 2)}</pre>
     </div>
   )
 }
 
-function EvenementContenu({ evt }: { evt: Evenement }) {
-  if (evt.type === 'message') {
-    return <p className="whitespace-pre-wrap">{String(evt.donnees.contenu ?? '')}</p>
+function Bulle({ evt, format }: { evt: Evenement; format: string }) {
+  const d = evt.data
+  const cadre = 'rounded-lg p-2 text-xs border'
+  switch (evt.type) {
+    case 'message': {
+      const texte = String(d.content)
+      return (
+        <div className={`${cadre} bg-white border-gray-200 text-gray-800`}>
+          {format === 'markdown'
+            ? <div className="markdown overflow-x-auto"><Markdown remarkPlugins={[remarkGfm]}>{texte}</Markdown></div>
+            : <p className="whitespace-pre-wrap">{texte}</p>}
+        </div>
+      )
+    }
+    case 'tool_call':
+      return <div className={`${cadre} bg-amber-50 border-amber-200`}>🔧 Appel <Appel nom={String(d.name)} args={d.args} /></div>
+    case 'tool_result':
+      return (
+        <div className={`${cadre} bg-green-50 border-green-200`}>
+          ↩️ <span className="font-mono font-semibold">{String(d.name)}</span>
+          {d.duration_ms !== undefined && <span className="text-gray-400 ml-2">{String(d.duration_ms)} ms</span>}
+          <pre className="text-[11px] overflow-auto max-h-32 whitespace-pre-wrap">{String(d.result)}</pre>
+        </div>
+      )
+    case 'interrupt':
+      return <div className={`${cadre} bg-orange-50 border-orange-300`}>⚠️ L’agent attend votre validation.</div>
+    case 'decision':
+      return <div className={`${cadre} bg-gray-100 border-gray-200`}>{d.approve ? '✅ Action approuvée' : '❌ Action refusée'}</div>
+    case 'error':
+      return <div className={`${cadre} bg-red-50 border-red-300 text-red-700 whitespace-pre-wrap`}>❌ {String(d.message)}</div>
+    case 'end':
+      return <div className="text-xs text-center text-gray-400">🏁 {STATUTS[d.status as keyof typeof STATUTS]}</div>
+    default:
+      return null // node_start : visible sur le canevas
   }
-  if (evt.type === 'tool_call') {
-    const calls = evt.donnees.tool_calls as Array<{ nom: string; args: unknown }> ?? []
-    return (
-      <div>
-        {calls.map((tc, i) => (
-          <div key={i}>
-            <span className="font-mono font-semibold">{tc.nom}</span>
-            <pre className="text-xs overflow-x-auto">{JSON.stringify(tc.args, null, 2)}</pre>
-          </div>
-        ))}
-      </div>
-    )
-  }
-  if (evt.type === 'tool_result') {
-    const res = evt.donnees.resultats as Array<{ outil: string; contenu: string }> ?? []
-    return (
-      <div>
-        {res.map((r, i) => (
-          <div key={i}>
-            <span className="font-mono font-semibold">{r.outil}</span>
-            <pre className="text-xs overflow-x-auto max-h-32">{r.contenu}</pre>
-          </div>
-        ))}
-      </div>
-    )
-  }
-  return <pre className="text-xs overflow-x-auto">{JSON.stringify(evt.donnees, null, 2)}</pre>
 }

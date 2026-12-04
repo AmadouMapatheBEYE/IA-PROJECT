@@ -1,91 +1,46 @@
-import { useCallback, useRef, useState } from 'react'
-import {
-  ReactFlow,
-  Background,
-  Controls,
-  MiniMap,
-  type Node,
-  type ReactFlowInstance,
-} from '@xyflow/react'
+import { Background, Controls, MiniMap, ReactFlow, useReactFlow, type NodeTypes } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 
-import { useWorkflowStore } from '../store/workflowStore'
+import { useStore } from '../store/workflowStore'
+import type { TypeBloc } from '../types/workflow'
 import { BlocNode } from './BlocNode'
-import { ConfigPanel } from './ConfigPanel'
-import { Palette } from './Palette'
-import type { BlocData, TypeBloc } from '../types/workflow'
 
-const NODE_TYPES = { blocNode: BlocNode }
+const NODE_TYPES: NodeTypes = { input: BlocNode, agent: BlocNode, excel_tool: BlocNode, fs_tool: BlocNode, output: BlocNode }
 
 export function Canvas() {
-  const { nodes, edges, onNodesChange, onEdgesChange, onConnect, addNode } = useWorkflowStore()
-  const [selectedNode, setSelectedNode] = useState<Node<BlocData> | null>(null)
-  const [dragType, setDragType] = useState<TypeBloc | null>(null)
-  const rfInstance = useRef<ReactFlowInstance | null>(null)
-  const wrapper = useRef<HTMLDivElement>(null)
+  const { nodes, edges, onNodesChange, onEdgesChange, onConnect, connexionValide, ajouterBloc } = useStore()
+  const statut = useStore((s) => s.statut)
+  const { screenToFlowPosition } = useReactFlow()
 
-  const onDrop = useCallback(
-    (e: React.DragEvent) => {
-      e.preventDefault()
-      if (!dragType || !rfInstance.current || !wrapper.current) return
-      const rect = wrapper.current.getBoundingClientRect()
-      const position = rfInstance.current.screenToFlowPosition({
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top,
-      })
-      addNode(dragType, position)
-      setDragType(null)
-    },
-    [dragType, addNode],
-  )
-
-  const onNodeClick = useCallback(
-    (_: React.MouseEvent, node: Node) => {
-      setSelectedNode(node as Node<BlocData>)
-    },
-    [],
-  )
-
-  // Synchroniser la config du nœud sélectionné si elle change dans le store
-  const nodesAvecSync = nodes.map((n) =>
-    n.id === selectedNode?.id ? { ...n } : n,
-  )
+  const deposer = (e: React.DragEvent) => {
+    e.preventDefault()
+    const type = e.dataTransfer.getData('application/agentflow') as TypeBloc
+    if (type) ajouterBloc(type, screenToFlowPosition({ x: e.clientX, y: e.clientY }))
+  }
 
   return (
-    <div className="flex flex-1 overflow-hidden">
-      <Palette onDragStart={(t) => setDragType(t)} />
-
-      <div
-        ref={wrapper}
-        className="flex-1 relative"
-        onDrop={onDrop}
-        onDragOver={(e) => e.preventDefault()}
+    <div className="flex-1 relative min-w-0" onDrop={deposer} onDragOver={(e) => e.preventDefault()}>
+      <ReactFlow
+        nodes={nodes}
+        edges={statut === 'running' ? edges.map((e) => ({ ...e, animated: true })) : edges}
+        nodeTypes={NODE_TYPES}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onConnect={onConnect}
+        isValidConnection={connexionValide}
+        deleteKeyCode={['Delete', 'Backspace']}
+        fitView
+        fitViewOptions={{ maxZoom: 1, padding: 0.15 }}
       >
-        <ReactFlow
-          nodes={nodesAvecSync}
-          edges={edges}
-          nodeTypes={NODE_TYPES}
-          onNodesChange={onNodesChange}
-          onEdgesChange={onEdgesChange}
-          onConnect={onConnect}
-          onNodeClick={onNodeClick}
-          onInit={(instance) => { rfInstance.current = instance }}
-          fitView
-          deleteKeyCode="Delete"
-        >
-          <Background gap={16} size={1} />
-          <Controls />
-          <MiniMap nodeStrokeWidth={3} zoomable pannable />
-        </ReactFlow>
-      </div>
-
-      <ConfigPanel
-        node={
-          selectedNode
-            ? (nodesAvecSync.find((n) => n.id === selectedNode.id) as Node<BlocData> | undefined) ?? null
-            : null
-        }
-      />
+        <Background gap={16} size={1} />
+        <Controls />
+        <MiniMap nodeStrokeWidth={3} zoomable pannable className="!hidden xl:!block" />
+      </ReactFlow>
+      {nodes.length === 0 && (
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none text-sm text-gray-400 text-center px-6">
+          Glissez des blocs depuis la palette, ou cliquez sur « Scénario démo ».
+        </div>
+      )}
     </div>
   )
 }
