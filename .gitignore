@@ -28,6 +28,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Dossier de travail (fichiers générés par l'agent)
+# Dossier de travail des agents et bases SQLite
+workspace/
 work/
-!work/.gitkeep
+data/
