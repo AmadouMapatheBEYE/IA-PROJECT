@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>AgentFlow — Rapport de projet</title>
+<style>
+  @page { size: A4; margin: 20mm 18mm; }
+  body { font-family: "Segoe UI", Arial, sans-serif; font-size: 11pt; line-height: 1.45; color: #1f2937; max-width: 175mm; margin: 0 auto; }
+  h1 { font-size: 20pt; color: #4338ca; margin: 0 0 2mm; }
+  h2 { font-size: 14pt; color: #4338ca; border-bottom: 1px solid #c7d2fe; padding-bottom: 1mm; margin-top: 7mm; break-after: avoid; }
+  h3 { font-size: 11.5pt; margin-bottom: 1mm; break-after: avoid; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 2mm 0; }
+  th, td { border: 1px solid #d1d5db; padding: 1.2mm 2mm; text-align: left; vertical-align: top; }
+  th { background: #eef2ff; }
+  tr { break-inside: avoid; }
+  pre { background: #f3f4f6; padding: 3mm; font-size: 8.8pt; border-radius: 2mm; white-space: pre-wrap; break-inside: avoid; }
+  code { font-family: Consolas, monospace; font-size: 0.93em; }
+  .meta { color: #6b7280; margin-bottom: 5mm; }
+</style>
+</head>
+<body>
+
+<h1>AgentFlow — plateforme visuelle de création d'agents IA</h1>
+<div class="meta">ISI — M2GL — Ingénierie Logicielle AI-Native 2 — 2026-2027 — Projet 01 (M. Assane BA)<br>
+Groupe : <em>à compléter (noms des membres et rôles)</em></div>
+
+<h2>1. Objectif</h2>
+<p>AgentFlow est une petite plateforme sans code. L'utilisateur dessine un agent sur un canevas, par
+glisser-déposer, le configure, puis discute avec lui en voyant chaque appel d'outil en direct. L'agent
+dispose de deux outils : <strong>Tool01</strong>, qui manipule des classeurs Excel avec openpyxl, et
+<strong>Tool02</strong>, qui gère des fichiers dans un dossier de travail. Avant toute écriture, l'agent
+s'arrête et attend une décision humaine.</p>
+<p>Le projet a deux niveaux : nous écrivons la plateforme qui fabrique des agents, puis nous l'utilisons
+pour fabriquer l'assistant de scolarité du scénario imposé (moyennes, classement, archivage).</p>
+
+<h2>2. Architecture</h2>
+<p>Le front ne fait que dessiner et envoyer un JSON. Tout le savoir-faire IA est dans le compilateur, qui
+transforme ce JSON en un graphe LangGraph exécutable.</p>
+<pre>React + React Flow + Zustand                 FastAPI (Python)
+┌──────────────────────────┐   JSON    ┌──────────────────────────────────┐
+│ Canevas, palette         │ ───────►  │ api/routes.py   REST + SSE       │
+│ Panneau de configuration │           │ compiler/       Pydantic, graphe │
+│ Chat, trace, validation  │ ◄───────  │ agent/runner.py exécution        │
+└──────────────────────────┘ événements│ tools/          Excel, Fichiers  │
+                                       │ db.py           SQLite           │
+                                       └───────┬──────────────────┬───────┘
+                                               │                  │
+                                        LLM (Ollama, ...)    workspace/ (bac à sable)</pre>
+
+<h3>2.1 Modules du back-end</h3>
+<table>
+<tr><th>Module</th><th>Responsabilité</th></tr>
+<tr><td><code>compiler/schema.py</code></td><td>Format JSON du workflow ; un modèle Pydantic par type de bloc, clés inconnues refusées.</td></tr>
+<tr><td><code>compiler/validator.py</code></td><td>Règles sur le graphe dessiné ; erreurs rattachées au bloc fautif.</td></tr>
+<tr><td><code>compiler/compiler.py</code></td><td>Instancie les outils reliés, crée le modèle, construit et compile le <code>StateGraph</code>.</td></tr>
+<tr><td><code>agent/runner.py</code></td><td>Exécute le graphe dans un thread, traduit les mises à jour en événements, gère pause et reprise.</td></tr>
+<tr><td><code>api/routes.py</code></td><td>Routes du sujet et flux Server-Sent Events.</td></tr>
+<tr><td><code>tools/</code></td><td>Résolution sûre des chemins, fabriques Excel et Fichiers, calculs de notes.</td></tr>
+<tr><td><code>db.py</code></td><td>Workflows, exécutions, événements et journal des outils (SQLAlchemy, SQLite).</td></tr>
+</table>
+
+<h3>2.2 Le graphe compilé</h3>
+<pre>START ──► modele ──┬──► validation ──► outils ──┬──► modele
+                   │       ▲   │ refus            │      ▲
+                   │       │   └──────────────────┼──────┘
+                   │       └──── appel suivant ───┘
+                   └──► END   (réponse sans appel d'outil)</pre>
+<p>Le nœud <code>modele</code> ajoute le prompt système et interroge le LLM. S'il demande des outils, le
+nœud <code>validation</code> prend le premier appel en attente. S'il écrit et que son bloc exige une
+validation, il appelle <code>interrupt()</code> : l'état est enregistré par le checkpointer
+SQLite et l'exécution s'arrête. La décision relance le graphe avec <code>Command(resume=...)</code>.</p>
+<p>Les appels d'un même message sont traités un par un, dans l'ordre. C'est une correction issue des
+essais réels : le modèle local proposait les trois écritures du scénario d'un seul coup, et une
+exécution parallèle aurait pu déplacer le classeur avant d'en tirer le classement. Chaque écriture a
+donc sa propre validation. Un refus ou une erreur abandonne les appels suivants, qui peuvent en dépendre, et
+le modèle reçoit un message l'expliquant. Le <code>ToolNode</code> est enveloppé pour émettre les
+événements, mesurer la durée et journaliser.</p>
+
+<h3>2.3 Exécution et temps réel</h3>
+<p>Chaque événement est écrit en base avec un numéro croissant. La route
+<code>GET /runs/{id}/events</code> les diffuse en SSE ; après une coupure, le navigateur reprend au
+dernier numéro reçu. Le même flux reste ouvert pendant la validation humaine. L'événement
+<code>node_start</code> allume le bloc correspondant sur le canevas.</p>
+<table>
+<tr><th>Événement</th><th>Contenu</th></tr>
+<tr><td><code>node_start</code></td><td>Bloc qui s'exécute</td></tr>
+<tr><td><code>tool_call</code> / <code>tool_result</code></td><td>Fonction, arguments, résultat, durée</td></tr>
+<tr><td><code>interrupt</code> / <code>decision</code></td><td>Écritures en attente ; réponse de l'utilisateur</td></tr>
+<tr><td><code>message</code></td><td>Texte produit par le modèle</td></tr>
+<tr><td><code>error</code> / <code>end</code></td><td>Échec ; statut final (<code>done</code>, <code>error</code>, <code>cancelled</code>)</td></tr>
+</table>
+
+<h3>2.4 Mémoire et reprise</h3>
+<p>La mémoire et la reprise reposent sur le <code>thread_id</code> du checkpointer. Avec la mémoire
+activée, le fil est partagé par les exécutions d'un même workflow ; sinon il est propre à l'exécution.
+La reprise utilise la copie du workflow enregistrée avec l'exécution : modifier le canevas pendant une
+pause ne change pas ce qui a été approuvé. Une validation en attente survit au redémarrage du serveur.
+Si une nouvelle exécution démarre alors qu'une validation attend, l'ancienne est annulée et
+l'historique est complété pour que le LLM ne reçoive jamais un appel d'outil sans réponse.</p>
+
+<h2>3. Format JSON du workflow</h2>
+<p>Le format reprend les <code>nodes</code> et <code>edges</code> de React Flow : le front l'envoie et le
+recharge tel quel, et c'est aussi le format d'export et d'import. Extrait du scénario :</p>
+<pre>{
+  "id": "wf-notes",
+  "name": "Rapport de notes M2GL",
+  "nodes": [
+    {"id": "in", "type": "input", "position": {"x": 0, "y": 80}, "data": {}},
+    {"id": "agent", "type": "agent", "position": {"x": 320, "y": 80},
+     "data": {"provider": "ollama", "model": "qwen2.5:3b", "temperature": 0,
+              "system_prompt": "...", "max_iterations": 12, "memory": false}},
+    {"id": "excel", "type": "excel_tool", "position": {"x": 180, "y": 300},
+     "data": {"root": "workspace/data", "allow_write": true,
+              "allow_calculations": true, "human_review": true}},
+    {"id": "fs", "type": "fs_tool", "position": {"x": 460, "y": 300},
+     "data": {"root": "workspace", "extensions": [".xlsx", ".csv", ".txt"],
+              "allow_write": true, "allow_delete": false, "human_review": true}},
+    {"id": "out", "type": "output", "position": {"x": 640, "y": 80}, "data": {}}
+  ],
+  "edges": [
+    {"source": "in", "target": "agent"},
+    {"source": "excel", "target": "agent", "targetHandle": "tools"},
+    {"source": "fs", "target": "agent", "targetHandle": "tools"},
+    {"source": "agent", "target": "out"}
+  ]
+}</pre>
+
+<h3>3.1 Champs par type de bloc</h3>
+<table>
+<tr><th>Type</th><th>Champs de <code>data</code> (valeur par défaut)</th></tr>
+<tr><td><code>input</code></td><td><code>welcome_message</code></td></tr>
+<tr><td><code>agent</code></td><td><code>provider</code> (ollama, google, groq, openai), <code>model</code> (obligatoire), <code>temperature</code> (0), <code>system_prompt</code>, <code>max_iterations</code> (10), <code>memory</code> (vrai)</td></tr>
+<tr><td><code>excel_tool</code></td><td><code>root</code>, <code>allow_read</code> (vrai), <code>allow_write</code> (faux), <code>allow_calculations</code> (faux), <code>human_review</code> (vrai)</td></tr>
+<tr><td><code>fs_tool</code></td><td><code>root</code>, <code>extensions</code> (.xlsx, .csv, .txt), <code>allow_write</code> (faux), <code>allow_delete</code> (faux), <code>human_review</code> (vrai)</td></tr>
+<tr><td><code>output</code></td><td><code>format</code> (markdown ou text)</td></tr>
+</table>
+
+<h3>3.2 Validation</h3>
+<p>Le bouton « Valider », et toute demande d'exécution, vérifient : exactement un bloc Entrée, Agent et
+Sortie ; au plus un bloc de chaque outil ; l'Entrée reliée à l'Agent et l'Agent à la Sortie ; chaque
+outil branché sur la poignée <code>tools</code> ; aucune autre connexion ; un modèle défini ; des
+dossiers racines existants et situés sous <code>workspace/</code>. Le canevas applique les mêmes règles
+de connexion au moment du glisser.</p>
+
+<h3>3.3 API</h3>
+<table>
+<tr><th>Méthode</th><th>Route</th><th>Rôle</th></tr>
+<tr><td>GET, POST</td><td><code>/workflows</code></td><td>Lister, créer</td></tr>
+<tr><td>GET, PUT</td><td><code>/workflows/{id}</code></td><td>Charger, enregistrer</td></tr>
+<tr><td>POST</td><td><code>/workflows/{id}/validate</code></td><td>Erreurs par bloc</td></tr>
+<tr><td>POST, GET</td><td><code>/workflows/{id}/runs</code></td><td>Démarrer une exécution, historique</td></tr>
+<tr><td>GET</td><td><code>/runs/{run_id}</code></td><td>Détail, événements, journal des outils</td></tr>
+<tr><td>GET</td><td><code>/runs/{run_id}/events</code></td><td>Flux SSE</td></tr>
+<tr><td>POST</td><td><code>/runs/{run_id}/decision</code></td><td>Approuver ou refuser</td></tr>
+</table>
+
+<h2>4. Les deux outils et leur sécurité</h2>
+<h3>4.1 Fonctions exposées au modèle</h3>
+<table>
+<tr><th>Fonction</th><th>Rôle</th><th>Écrit</th></tr>
+<tr><td><code>excel_lister_feuilles</code></td><td>Feuilles et dimensions</td><td>Non</td></tr>
+<tr><td><code>excel_lire_plage</code></td><td>Valeurs d'une plage, 500 lignes et 100 colonnes au plus</td><td>Non</td></tr>
+<tr><td><code>excel_ecrire_cellules</code></td><td>Écrit des cellules</td><td>Oui</td></tr>
+<tr><td><code>excel_ajouter_feuille</code></td><td>Ajoute une feuille avec en-têtes</td><td>Oui</td></tr>
+<tr><td><code>excel_creer_classeur</code></td><td>Crée un classeur</td><td>Oui</td></tr>
+<tr><td><code>excel_ajouter_moyennes</code> *</td><td>Calcule les notes de module et ajoute la colonne Moyenne</td><td>Oui</td></tr>
+<tr><td><code>excel_creer_classement</code> *</td><td>Calcule les moyennes pondérées et crée le classement</td><td>Oui</td></tr>
+<tr><td><code>fs_lister</code></td><td>Noms, tailles, dates</td><td>Non</td></tr>
+<tr><td><code>fs_lire_texte</code></td><td>Contenu texte, 20 Ko au plus</td><td>Non</td></tr>
+<tr><td><code>fs_ecrire_texte</code></td><td>Écrit un fichier texte</td><td>Oui</td></tr>
+<tr><td><code>fs_creer_dossier</code></td><td>Crée un dossier</td><td>Oui</td></tr>
+<tr><td><code>fs_deplacer</code></td><td>Déplace ou renomme sans écraser</td><td>Oui</td></tr>
+<tr><td><code>fs_supprimer</code></td><td>Supprime (désactivé par défaut)</td><td>Oui</td></tr>
+</table>
+<p>* Extension du sujet, présente seulement si <code>allow_calculations</code> est coché.</p>
+
+<h3>4.2 Menaces et protections</h3>
+<table>
+<tr><th>Menace</th><th>Protection</th></tr>
+<tr><td>Sortie du dossier par <code>..</code>, chemin absolu, lettre de lecteur ou chemin réseau</td><td><code>chemin_sur()</code> refuse ces formes puis vérifie que le chemin résolu reste sous la racine.</td></tr>
+<tr><td>Lien symbolique pointant dehors</td><td>La vérification porte sur le chemin résolu ; le listage ignore ces entrées.</td></tr>
+<tr><td>Motif de listage <code>../*</code></td><td>Séparateurs et <code>..</code> interdits dans le motif.</td></tr>
+<tr><td>Racine choisie hors du projet via l'API</td><td>La racine doit se trouver sous <code>workspace/</code> ; le modèle ne la choisit jamais.</td></tr>
+<tr><td>Création de fichiers exécutables</td><td>Liste blanche d'extensions, appliquée aussi à la destination d'un déplacement.</td></tr>
+<tr><td>Fonction non autorisée</td><td>Elle n'est pas exposée au modèle.</td></tr>
+<tr><td>Écrasement ou perte de données</td><td>Ni création de classeur ni déplacement n'écrasent ; suppression désactivée par défaut ; validation humaine.</td></tr>
+<tr><td>Réponse trop volumineuse</td><td>Limites de taille et de lignes.</td></tr>
+<tr><td>Erreur d'un outil</td><td>Transformée en message lisible par le modèle ; l'agent continue.</td></tr>
+<tr><td>Boucle sans fin</td><td>Nombre maximal d'itérations et limite de récursion.</td></tr>
+</table>
+<p>Chaque appel est journalisé : workflow, exécution, fonction, arguments, durée et résultat. Le contenu
+d'une cellule ou d'un fichier peut contenir des instructions destinées au modèle (injection de prompt) :
+le bac à sable limite les dégâts et la validation humaine reste le dernier rempart.</p>
+
+<h2>5. Choix techniques</h2>
+<table>
+<tr><th>Choix</th><th>Raison</th></tr>
+<tr><td><code>StateGraph</code> écrit à la main plutôt qu'un agent prêt à l'emploi</td><td>Objectif pédagogique et contrôle précis de la validation humaine.</td></tr>
+<tr><td><code>interrupt()</code> et checkpointer SQLite</td><td>Pause et reprise fiables, même après redémarrage.</td></tr>
+<tr><td>SSE plutôt que WebSocket</td><td>Le flux ne va que du serveur au navigateur ; reconnexion automatique.</td></tr>
+<tr><td>Événements persistés puis relus</td><td>Historique rejouable et aucun événement perdu.</td></tr>
+<tr><td>Fabriques d'outils</td><td>La configuration du bloc fixe racine et droits à la compilation.</td></tr>
+<tr><td>Ollama en local (<code>qwen2.5</code>)</td><td>Gratuit, sans clé, les notes ne quittent pas le poste. Les autres fournisseurs restent sélectionnables.</td></tr>
+<tr><td>Fenêtre de contexte fixée à 8192 tokens</td><td>La valeur par défaut d'Ollama tronque silencieusement la conversation.</td></tr>
+<tr><td>Calculs de notes en Python</td><td>Voir ci-dessous.</td></tr>
+<tr><td>Zustand, formulaires typés par bloc</td><td>État du canevas simple, configuration sans écrire de JSON.</td></tr>
+</table>
+
+<h3>5.1 Qui calcule ?</h3>
+<p>openpyxl ne recalcule pas les formules ; le sujet laisse le calcul à Python ou au modèle. Sur notre
+poste (processeur i5-8350U, sans carte graphique), <code>qwen2.5:3b</code> génère environ 4,6 tokens par
+seconde et <code>qwen2.5:7b</code> environ 2. Faire lire puis calculer 125 notes par le modèle serait
+trop lent pour la démonstration et peu fiable. Nous avons donc ajouté deux fonctions : le modèle choisit
+et enchaîne les actions, Python fait l'arithmétique avec le type <code>Decimal</code> (arrondi au
+centième, ABS compté 0, coefficients lus dans la feuille Infos). Elles sont contrôlées par un test qui
+compare leurs résultats à un recalcul indépendant.</p>
+
+<h2>6. Tests et résultats</h2>
+<table>
+<tr><th>Fichier de test</th><th>Ce qui est vérifié</th></tr>
+<tr><td><code>test_security.py</code></td><td>Tentatives de sortie du bac à sable</td></tr>
+<tr><td><code>test_excel_tool.py</code>, <code>test_fs_tool.py</code></td><td>Fonctions, droits, erreurs, chemins refusés</td></tr>
+<tr><td><code>test_calculs.py</code></td><td>Moyennes et classement sur le classeur de démonstration</td></tr>
+<tr><td><code>test_validator.py</code></td><td>Règles du graphe, dossiers, clés inconnues</td></tr>
+<tr><td><code>test_end_to_end.py</code></td><td>API complète avec modèle simulé : pause, accord, refus, mémoire, annulation, redémarrage, limite d'itérations</td></tr>
+</table>
+<p>Ces tests n'utilisent aucun réseau. Le script <code>tests/e2e_reel.py</code> joue le scénario imposé
+contre un vrai modèle.</p>
+<h3>6.1 Résultats mesurés</h3>
+<ul>
+<li>Tests automatiques : 46 réussis sous Python 3.11 (image Docker du back-end) ; sous Windows, Python 3.15,
+45 réussis et 1 ignoré (création de liens symboliques non autorisée).</li>
+<li>Compilation du front (TypeScript et Vite) réussie ; parcours vérifié dans le navigateur avec un modèle simulé.</li>
+</ul>
+<p>Scénario imposé joué avec un vrai modèle Ollama, sur processeur i5-8350U sans carte graphique :</p>
+<table>
+<tr><th>Modèle</th><th>Version du moteur</th><th>Durée</th><th>Résultat</th></tr>
+<tr><td><code>qwen2.5:3b</code></td><td>Appels en lot</td><td>210 s</td><td>Réussi, mais une seule validation pour trois écritures</td></tr>
+<tr><td><code>qwen2.5:3b</code></td><td>Un appel à la fois</td><td>151 s et 134 s</td><td>Réussi aux deux essais, trois validations</td></tr>
+<tr><td><code>qwen2.5:7b</code></td><td>Un appel à la fois</td><td>403 s</td><td>Échec : préfixe <code>data/</code> en trop, puis archivage malgré les erreurs</td></tr>
+</table>
+<p>L'échec du modèle 7b a conduit à deux corrections, couvertes par un test mais non rejouées avec ce
+modèle : après une erreur, les appels suivants du même message sont abandonnés ; l'erreur de fichier
+introuvable liste désormais les classeurs disponibles. Le modèle <code>qwen2.5:3b</code> est le choix
+par défaut. Dans le classement obtenu, les trois premiers sont Adja Sall (16,59), Ibrahima Sow (14,89)
+et Abdoulaye Kane (14,83). Ces durées reposent sur peu d'essais : un modèle de langage n'est pas
+parfaitement reproductible.</p>
+
+<h2>7. Limites et perspectives</h2>
+<ul>
+<li>Un seul agent et un seul bloc de chaque outil par workflow.</li>
+<li>Application prévue pour un poste local : pas d'authentification ni de gestion des utilisateurs.</li>
+<li>Les formules Excel ne sont pas recalculées ; seules les valeurs en cache sont lues.</li>
+<li>Les fonctions de calcul supposent la structure du classeur de notes (feuille de coefficients, colonnes Matricule, Prénom, Nom, CC, Examen).</li>
+<li>Un petit modèle local est lent et peut se tromper dans le choix ou les arguments d'un outil ; la validation humaine permet de refuser.</li>
+<li>La réponse arrive par message complet, sans affichage mot à mot.</li>
+<li>La suppression et les écritures n'ont pas d'annulation automatique.</li>
+</ul>
+<p>Pistes : plusieurs agents sur un même canevas, sauvegarde automatique des fichiers avant écriture,
+affichage mot à mot, authentification, nouveaux blocs d'outils ajoutés par une simple fabrique.</p>
+
+</body>
+</html>
