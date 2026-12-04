@@ -1,41 +1,30 @@
-"""
-Point d'entrée FastAPI.
-Lance avec : uvicorn app.main:app --reload
-"""
+"""Point d'entrée FastAPI : uvicorn app.main:app --reload"""
 import logging
-import os
-from pathlib import Path
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 
+from app.agent.runner import Moteur
 from app.api.routes import router
+from app.settings import data_dir, preparer_workspace
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s — %(message)s")
 
-WORK_DIR = Path(os.getenv("WORK_DIR", "./work")).resolve()
-WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(
-    title="AgentFlow API",
-    description="Plateforme visuelle de création d'agents IA — ISI M2GL 2026-2027",
-    version="1.0.0",
-)
+@asynccontextmanager
+async def cycle_de_vie(app: FastAPI):
+    preparer_workspace()
+    app.state.moteur = Moteur(data_dir())
+    yield
+    app.state.moteur.fermer()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-app.include_router(router, prefix="/api/v1")
+app = FastAPI(title="AgentFlow API", version="1.0.0", lifespan=cycle_de_vie)
+# Routes du sujet à la racine, et sous /api/v1 pour le proxy du front.
+app.include_router(router)
+app.include_router(router, prefix="/api/v1", include_in_schema=False)
 
 
 @app.get("/health")
-async def health():
-    return {"statut": "ok", "work_dir": str(WORK_DIR)}
+def health():
+    return {"status": "ok"}
