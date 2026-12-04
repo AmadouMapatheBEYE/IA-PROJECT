@@ -1,162 +1,161 @@
 # AgentFlow — ISI M2GL 2026-2027
 
-Plateforme visuelle de création d'agents IA. L'utilisateur dessine un agent sur un canvas ReactFlow, le configure, puis l'exécute. Le backend Python compile le graphe JSON en un agent LangGraph exécutable.
-
----
+Plateforme visuelle de création d'agents IA : on dessine un agent sur un canevas React Flow, on le
+configure, puis on l'exécute en suivant chaque appel d'outil en direct. Le back-end compile le JSON du
+workflow en un graphe LangGraph.
 
 ## Architecture
 
 ```
-Projet01_M2GL/
-├── backend/
-│   ├── app/
-│   │   ├── tools/
-│   │   │   ├── security.py        # chemin_sur() — défense traversée de répertoire
-│   │   │   ├── excel_tool.py      # Tool 01 : openpyxl (lire/écrire classeurs)
-│   │   │   └── fs_tool.py         # Tool 02 : système de fichiers
-│   │   ├── compiler/
-│   │   │   ├── schema.py          # Modèles Pydantic Workflow / Bloc / Arête
-│   │   │   ├── validator.py       # Validation sémantique (cycles, champs manquants)
-│   │   │   └── compiler.py        # JSON → LangGraph StateGraph
-│   │   ├── agent/
-│   │   │   └── runner.py          # Cycle de vie run, streaming, human-in-the-loop
-│   │   ├── api/
-│   │   │   └── routes.py          # FastAPI REST + SSE
-│   │   └── main.py
-│   ├── tests/                     # pytest — unitaires + intégration
-│   ├── scenarios/
-│   │   └── notes_m2gl.json        # Scénario démo ISI
-│   └── requirements.txt
-├── frontend/
-│   └── src/
-│       ├── components/            # Canvas, Palette, ConfigPanel, ChatPanel, Toolbar
-│       ├── store/workflowStore.ts # Zustand
-│       ├── api/client.ts          # Axios + SSE
-│       └── types/workflow.ts
-├── work/                          # Dossier de travail (fichiers Excel, sorties)
-├── docker-compose.yml
-└── .env.example
+backend/app/
+  tools/       security.py (bac à sable), excel_tool.py (Tool01), fs_tool.py (Tool02)
+  compiler/    schema.py (JSON + Pydantic), validator.py, compiler.py (JSON -> StateGraph)
+  agent/       runner.py (exécution, interruption et reprise)
+  api/         routes.py (REST + SSE)
+  db.py        workflows, exécutions, événements, journal des outils (SQLAlchemy + SQLite)
+frontend/src/  components/, store/ (Zustand), api/
 ```
 
----
+Graphe compilé :
 
-## Démarrage rapide
+```
+START -> modele -+-> validation (interrupt) -> outils (ToolNode) -+-> modele
+                 |       ^         '-- refus ----------------------|---^
+                 |       '------------- appel suivant -------------'
+                 '-> END
+```
 
-### Prérequis
-- Python 3.11+
-- Node.js 20+
-- (optionnel) Docker + Docker Compose
+## Installation
 
-### Backend (développement)
+Prérequis : Python 3.11+, Node.js 20+, et [Ollama](https://ollama.com) (local ou en conteneur).
 
-```bash
+### Modèle
+
+Avec Ollama installé sur le poste :
+
+```powershell
+ollama pull qwen2.5:3b
+```
+
+Ou avec Docker :
+
+```powershell
+docker compose up -d ollama
+```
+
+```powershell
+docker compose exec ollama ollama pull qwen2.5:3b
+```
+
+Aucun fichier `.env` n'est nécessaire avec Ollama. Pour un fournisseur en ligne (Gemini, Groq,
+OpenAI), copier `.env.example` en `.env`, renseigner la clé et choisir le fournisseur dans le bloc Agent.
+
+### API
+
+```powershell
 cd backend
 python -m venv .venv
-# Windows :
-.venv\Scripts\activate
-# Linux/Mac :
-source .venv/bin/activate
-
+.venv\Scripts\activate          # Linux/Mac : source .venv/bin/activate
 pip install -r requirements.txt
-
-# Copier et remplir la clé LLM
-cp ../.env.example ../.env
-
-# Copier le fichier de notes dans le dossier de travail
-cp ../notes_M2GL.xlsx ../work/
-
-uvicorn app.main:app --reload
-# → http://localhost:8000
-# → http://localhost:8000/docs  (Swagger)
+uvicorn app.main:app --reload   # http://localhost:8000/docs
 ```
 
-### Frontend (développement)
+### Interface
 
-```bash
+```powershell
 cd frontend
 npm install
-npm run dev
-# → http://localhost:5173
+npm run dev                     # http://localhost:5173
 ```
 
 ### Docker Compose (tout en un)
 
-```bash
-cp .env.example .env
-# Remplir OPENAI_API_KEY dans .env
-cp notes_M2GL.xlsx work/
-
+```powershell
 docker compose up --build
-# Backend  → http://localhost:8000
-# Frontend → http://localhost:5173
 ```
 
----
+Pour réutiliser un volume de modèles Ollama existant, définir `OLLAMA_VOLUME` dans `.env`.
 
 ## Tests
 
-```bash
+```powershell
 cd backend
-pytest -v
+pytest
 ```
 
-Les tests couvrent :
-- **Sécurité** : traversée de répertoire, chemins absolus
-- **ExcelTool** : lister, lire, écrire, créer classeur, ajouter feuille
-- **FsTool** : lister, lire, écrire, déplacer, supprimer (activé/désactivé)
-- **Validateur** : cycles, blocs manquants, champs absents
-- **Compilateur** : création du graphe, exécution avec LLM mocké
+Sans réseau ni clé : sorties du bac à sable, les deux outils, le validateur, et des tests de bout en
+bout avec un modèle simulé (pause, approbation, refus, mémoire, reprise après redémarrage).
 
----
+Scénario avec un vrai modèle, l'API étant lancée (plusieurs minutes sur CPU) :
 
-## API REST
-
-| Méthode | Route | Description |
-|---|---|---|
-| POST | `/api/v1/workflows` | Créer un workflow |
-| GET | `/api/v1/workflows/{id}` | Charger |
-| PUT | `/api/v1/workflows/{id}` | Sauvegarder |
-| POST | `/api/v1/workflows/{id}/validate` | Valider |
-| POST | `/api/v1/workflows/{id}/run` | Lancer une exécution |
-| GET | `/api/v1/runs/{run_id}/events` | Stream SSE des événements |
-| POST | `/api/v1/runs/{run_id}/decision` | Approuver / Refuser (human-in-the-loop) |
-| GET | `/api/v1/workflows/{id}/runs` | Historique |
-
----
-
-## Scénario de démo — Notes M2GL
-
-1. Copier `notes_M2GL.xlsx` dans `work/`
-2. Dans l'interface, cliquer **Scénario démo**
-3. Cliquer **▶** ou envoyer le message : *"Calcule les moyennes et génère le rapport"*
-4. Observer la trace en direct : chaque appel d'outil s'allume
-5. Approuver les écritures quand la validation humaine apparaît
-6. Le rapport final est créé dans `work/resultats_M2GL.xlsx`
-
----
-
-## Règle de calcul
-
-```
-note_module  = 0.4 × CC + 0.6 × Examen   (ABS = 0)
-moyenne_gen  = Σ(note_module × coeff) / Σ(coeff)
-
-Coefficients :
-  Agents IA                  3
-  Génie logiciel avancé      3
-  Architecture logicielle    2
-  Bases de données avancées  2
-  Gestion de projet          1
+```powershell
+python tests/e2e_reel.py qwen2.5:3b
 ```
 
----
+## Format du workflow
 
-## Stack technique
+Les `nodes` et `edges` de React Flow ; exemple complet dans `backend/scenarios/notes_m2gl.json`.
 
-| Couche | Technologie |
+| type | champs de `data` |
 |---|---|
-| LLM | OpenAI GPT-4o-mini / Gemini / Ollama |
-| Agent | LangChain + LangGraph (ReAct + human-in-the-loop) |
-| Backend | Python 3.11, FastAPI, openpyxl, SQLAlchemy + SQLite |
-| Frontend | React 18, ReactFlow (@xyflow/react), Zustand, Tailwind CSS |
-| Déploiement | Docker Compose |
+| `input` | `welcome_message` |
+| `agent` | `provider` (ollama, google, groq, openai), `model`, `temperature`, `system_prompt`, `max_iterations`, `memory` |
+| `excel_tool` | `root`, `allow_read`, `allow_write`, `allow_calculations`, `human_review` |
+| `fs_tool` | `root`, `extensions`, `allow_write`, `allow_delete`, `human_review` |
+| `output` | `format` (text, markdown) |
+
+Un outil se branche par une arête `{"source": "excel", "target": "agent", "targetHandle": "tools"}`.
+
+## API
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| GET, POST | `/workflows` | Lister, créer |
+| GET, PUT | `/workflows/{id}` | Charger, enregistrer |
+| POST | `/workflows/{id}/validate` | Erreurs par bloc |
+| POST | `/workflows/{id}/runs` | Démarrer (`{"message": "..."}`) |
+| GET | `/workflows/{id}/runs` | Historique |
+| GET | `/runs/{run_id}` | Détail, événements et journal des outils |
+| GET | `/runs/{run_id}/events` | Flux SSE : `node_start`, `tool_call`, `tool_result`, `interrupt`, `decision`, `message`, `error`, `end` |
+| POST | `/runs/{run_id}/decision` | `{"approve": true}` ou `false` |
+
+Les mêmes routes existent sous `/api/v1` (utilisé par l'interface).
+
+## Sécurité des outils
+
+- Les racines des blocs doivent se trouver dans `workspace/` ; le modèle ne les choisit jamais.
+- Chemins absolus, lettres de lecteur, `..` et liens symboliques sortants refusés.
+- Liste blanche d'extensions, lecture texte limitée à 20 Ko, plages Excel limitées à 500 lignes.
+- Les fonctions non autorisées par le bloc ne sont pas exposées au modèle.
+- Validation humaine avant chaque écriture ; un refus ou une erreur abandonne les appels suivants du même message.
+- Ni création de classeur ni déplacement n'écrasent un fichier existant.
+- Chaque appel est journalisé (workflow, exécution, fonction, arguments, durée, résultat).
+
+## Scénario de démonstration
+
+1. Cliquer sur **🎓 Scénario démo**.
+2. Envoyer : *« Calcule la moyenne de chaque étudiant, ajoute une colonne Moyenne, crée resultats.xlsx
+   avec le classement, puis range les anciens fichiers dans un dossier archives »*.
+3. Approuver les écritures. Les fichiers sont dans `workspace/data/`.
+
+Pour rejouer le scénario :
+
+```powershell
+cd backend
+python -m app.reset_demo
+```
+
+Avec la mémoire activée, l'agent se souvient des exécutions précédentes du même workflow : après une
+réinitialisation, désactiver la mémoire ou créer un nouveau workflow (➕ Nouveau puis Importer).
+
+## Limites
+
+- Un seul bloc de chaque type par workflow.
+- openpyxl ne recalcule pas les formules : seules les valeurs en cache sont lues.
+- Avec `allow_calculations`, Tool01 ajoute `excel_ajouter_moyennes` et `excel_creer_classement` : Python
+  calcule, le modèle enchaîne. Sans cette option, les calculs sont faits par le modèle.
+- Pas d'authentification : application prévue pour un poste local.
+
+## Rapport
+
+[docs/rapport.pdf](docs/rapport.pdf), source dans `docs/rapport.html`.
