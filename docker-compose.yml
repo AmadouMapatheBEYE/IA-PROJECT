@@ -1,26 +1,38 @@
-version: '3.9'
-
 services:
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
+  ollama:
+    image: ollama/ollama
     ports:
-      - "8000:8000"
+      - "127.0.0.1:11434:11434"
     volumes:
-      - ./work:/app/work
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - WORK_DIR=/app/work
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      OLLAMA_BASE_URL: http://ollama:11434
+    volumes:
+      - ./workspace:/srv/workspace
+      - ./data:/srv/data
+      - ./notes_M2GL.xlsx:/srv/notes_M2GL.xlsx:ro
+    depends_on:
+      - ollama
     restart: unless-stopped
 
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
+    build: ./frontend
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     depends_on:
       - backend
     restart: unless-stopped
+
+volumes:
+  ollama-models:
+    # OLLAMA_VOLUME=nom_d_un_volume_existant réutilise des modèles déjà téléchargés
+    name: ${OLLAMA_VOLUME:-agentflow_ollama-models}
