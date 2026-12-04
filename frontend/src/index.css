@@ -11,3 +11,21 @@ html, body, #root {
   margin: 0;
   padding: 0;
 }
+
+/* React Flow stylise les types « input » et « output » : nos nœuds dessinent leur propre cadre. */
+.react-flow__node-input,
+.react-flow__node-output {
+  padding: 0;
+  border: 0;
+  width: auto;
+  background: transparent;
+  box-shadow: none !important;
+}
+
+.markdown h1, .markdown h2, .markdown h3 { font-weight: 600; margin: 0.4rem 0; }
+.markdown p { margin: 0.3rem 0; }
+.markdown ul { list-style: disc; padding-left: 1.1rem; }
+.markdown ol { list-style: decimal; padding-left: 1.1rem; }
+.markdown table { border-collapse: collapse; margin: 0.3rem 0; }
+.markdown th, .markdown td { border: 1px solid #e5e7eb; padding: 2px 6px; }
+.markdown code { background: #f3f4f6; padding: 0 3px; border-radius: 3px; }

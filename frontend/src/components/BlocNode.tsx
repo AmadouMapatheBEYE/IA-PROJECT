@@ -1,47 +1,47 @@
 import { memo } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
-import type { BlocData } from '../types/workflow'
+import { BLOCS, estOutil } from '../blocs'
+import { useStore, type Bloc } from '../store/workflowStore'
 
-const COULEUR: Record<string, string> = {
-  entree: 'bg-green-100 border-green-500',
-  agent: 'bg-indigo-100 border-indigo-500',
-  outil: 'bg-amber-100 border-amber-500',
-  sortie: 'bg-red-100 border-red-500',
+function resume(type: string, d: Record<string, unknown>): string {
+  if (type === 'agent') return String(d.model || 'aucun modèle')
+  if (estOutil(type)) return `${d.root || '?'}${d.allow_write ? ' · écriture' : ' · lecture'}`
+  if (type === 'output') return String(d.format ?? 'markdown')
+  return 'message utilisateur'
 }
 
-const ICONE: Record<string, string> = {
-  entree: '💬',
-  agent: '🤖',
-  outil: '🔧',
-  sortie: '📤',
-}
+export const BlocNode = memo(({ id, type, data, selected }: NodeProps<Bloc>) => {
+  const bloc = BLOCS[type]
+  const actif = useStore((s) => s.blocActif === id)
+  const enAttente = useStore((s) => s.statut === 'waiting')
+  const enErreur = useStore((s) => s.erreurs.some((e) => e.node === id))
 
-export const BlocNode = memo(({ data, selected }: NodeProps<BlocData>) => {
-  const cls = COULEUR[data.type] ?? 'bg-gray-100 border-gray-400'
   return (
     <div
-      className={`rounded-lg border-2 px-4 py-3 shadow-sm min-w-[140px] cursor-pointer
-        ${cls} ${selected ? 'ring-2 ring-offset-1 ring-brand-600' : ''}`}
+      className={`relative rounded-lg border-2 px-3 py-2 w-48 shadow-sm ${bloc.couleur}
+        ${selected ? 'ring-2 ring-offset-1 ring-brand-600' : ''}
+        ${enErreur ? '!border-red-600 outline outline-2 outline-red-400' : ''}
+        ${actif ? `ring-4 ${enAttente ? 'ring-orange-400' : 'ring-sky-400 animate-pulse'}` : ''}`}
     >
-      <Handle type="target" position={Position.Left} className="!w-3 !h-3" />
+      {type === 'agent' && <Handle type="target" position={Position.Left} className="!w-3 !h-3" />}
+      {type === 'output' && <Handle type="target" position={Position.Left} className="!w-3 !h-3" />}
+      {(type === 'input' || type === 'agent') && <Handle type="source" position={Position.Right} className="!w-3 !h-3" />}
+      {estOutil(type) && <Handle type="source" position={Position.Top} className="!w-3 !h-3 !bg-amber-500" />}
+
       <div className="flex items-center gap-2">
-        <span className="text-lg">{ICONE[data.type] ?? '📦'}</span>
-        <div>
-          <div className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-            {data.type}
-          </div>
-          <div className="text-sm font-medium text-gray-800 truncate max-w-[120px]">
-            {data.label}
-          </div>
+        <span className="text-lg">{bloc.icone}</span>
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-gray-800 truncate">{String(data.label || bloc.titre)}</div>
+          <div className="text-[11px] text-gray-500 truncate">{resume(type, data)}</div>
         </div>
       </div>
-      <Handle type="source" position={Position.Right} id="default" className="!w-3 !h-3" />
-      <Handle
-        type="source"
-        position={Position.Bottom}
-        id="tools"
-        className="!w-3 !h-3 !bg-amber-500"
-      />
+
+      {type === 'agent' && (
+        <>
+          <div className="text-[10px] text-center text-amber-700 mt-1 -mb-1">outils</div>
+          <Handle id="tools" type="target" position={Position.Bottom} className="!w-4 !h-3 !rounded-sm !bg-amber-500" />
+        </>
+      )}
     </div>
   )
 })

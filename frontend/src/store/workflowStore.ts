@@ -1,147 +1,119 @@
 import { create } from 'zustand'
 import {
-  addEdge,
-  applyNodeChanges,
-  applyEdgeChanges,
-  type Node,
-  type Edge,
-  type Connection,
-  type NodeChange,
-  type EdgeChange,
+  addEdge, applyEdgeChanges, applyNodeChanges,
+  type Connection, type Edge, type EdgeChange, type Node, type NodeChange,
 } from '@xyflow/react'
-import type { BlocData, Evenement, Workflow } from '../types/workflow'
+import { BLOCS, estOutil } from '../blocs'
+import type { Donnees, ErreurValidation, Evenement, Statut, TypeBloc, Workflow } from '../types/workflow'
 
-interface WorkflowState {
-  // Canvas
-  nodes: Node<BlocData>[]
+export type Bloc = Node<Donnees, TypeBloc>
+
+interface Etat {
+  nodes: Bloc[]
   edges: Edge[]
   workflowId: string | null
-  workflowNom: string
+  nom: string
+  erreurs: ErreurValidation[]
+  notification: string
 
-  // Exécution
   runId: string | null
+  statut: Statut | null
   evenements: Evenement[]
-  enCours: boolean
-  interrupted: boolean
-  pendingToolCalls: Array<{ nom: string; args: unknown }>
+  blocActif: string | null
 
-  // Actions canvas
-  onNodesChange: (changes: NodeChange[]) => void
+  onNodesChange: (changes: NodeChange<Bloc>[]) => void
   onEdgesChange: (changes: EdgeChange[]) => void
-  onConnect: (connection: Connection) => void
-  addNode: (type: BlocData['type'], position: { x: number; y: number }) => void
-  updateNodeConfig: (id: string, config: Record<string, unknown>) => void
-  setWorkflowId: (id: string) => void
-  setWorkflowNom: (nom: string) => void
-  loadFromWorkflow: (wf: Workflow) => void
-  toWorkflow: () => Workflow
+  onConnect: (c: Connection) => void
+  connexionValide: (c: Connection | Edge) => boolean
+  ajouterBloc: (type: TypeBloc, position: { x: number; y: number }) => void
+  modifierBloc: (id: string, data: Donnees) => void
+  charger: (wf: Workflow, id: string | null) => void
+  exporter: () => Workflow
+  notifier: (message: string) => void
 
-  // Actions exécution
-  setRunId: (id: string) => void
-  addEvenement: (evt: Evenement) => void
-  setEnCours: (v: boolean) => void
-  setInterrupted: (v: boolean, calls?: Array<{ nom: string; args: unknown }>) => void
-  resetRun: () => void
+  nouvelleTrace: (runId: string | null) => void
+  recevoir: (evt: Evenement) => void
 }
 
-let _nodeCounter = 0
-const newId = () => `node-${Date.now()}-${_nodeCounter++}`
+const traceVide = { runId: null, statut: null, evenements: [], blocActif: null }
 
-const TYPE_COULEUR: Record<string, string> = {
-  entree: '#22c55e',
-  agent: '#6366f1',
-  outil: '#f59e0b',
-  sortie: '#ef4444',
-}
-
-export const useWorkflowStore = create<WorkflowState>((set, get) => ({
+export const useStore = create<Etat>((set, get) => ({
   nodes: [],
   edges: [],
   workflowId: null,
-  workflowNom: 'Nouveau workflow',
-  runId: null,
-  evenements: [],
-  enCours: false,
-  interrupted: false,
-  pendingToolCalls: [],
+  nom: 'Nouveau workflow',
+  erreurs: [],
+  notification: '',
+  ...traceVide,
 
-  onNodesChange: (changes) =>
-    set((s) => ({ nodes: applyNodeChanges(changes, s.nodes) as Node<BlocData>[] })),
+  onNodesChange: (changes) => set((s) => ({ nodes: applyNodeChanges(changes, s.nodes) })),
+  onEdgesChange: (changes) => set((s) => ({ edges: applyEdgeChanges(changes, s.edges) })),
+  onConnect: (c) => set((s) => ({ edges: addEdge(c, s.edges) })),
 
-  onEdgesChange: (changes) =>
-    set((s) => ({ edges: applyEdgeChanges(changes, s.edges) })),
-
-  onConnect: (connection) =>
-    set((s) => ({ edges: addEdge({ ...connection, animated: false }, s.edges) })),
-
-  addNode: (type, position) => {
-    const id = newId()
-    const node: Node<BlocData> = {
-      id,
-      type: 'blocNode',
-      position,
-      data: {
-        label: type.charAt(0).toUpperCase() + type.slice(1),
-        type,
-        config: {},
-      },
-      style: { border: `2px solid ${TYPE_COULEUR[type] ?? '#888'}` },
-    }
-    set((s) => ({ nodes: [...s.nodes, node] }))
+  connexionValide: (c) => {
+    const type = (id: string) => get().nodes.find((n) => n.id === id)?.type
+    const source = type(c.source)
+    const cible = type(c.target)
+    if (c.targetHandle === 'tools') return estOutil(source) && cible === 'agent'
+    return (source === 'input' && cible === 'agent') || (source === 'agent' && cible === 'output')
   },
 
-  updateNodeConfig: (id, config) =>
+  ajouterBloc: (type, position) => {
+    if (get().nodes.some((n) => n.type === type)) {
+      get().notifier(`Un seul bloc « ${BLOCS[type].titre} » par workflow.`)
+      return
+    }
+    const id = `${type}-${Date.now().toString(36)}`
+    set((s) => ({ nodes: [...s.nodes, { id, type, position, data: structuredClone(BLOCS[type].defaut) }] }))
+  },
+
+  modifierBloc: (id, data) =>
     set((s) => ({
-      nodes: s.nodes.map((n) =>
-        n.id === id ? { ...n, data: { ...n.data, config } } : n,
-      ),
+      nodes: s.nodes.map((n) => (n.id === id ? { ...n, data: { ...n.data, ...data } } : n)),
+      erreurs: s.erreurs.filter((e) => e.node !== id),
     })),
 
-  setWorkflowId: (id) => set({ workflowId: id }),
-  setWorkflowNom: (nom) => set({ workflowNom: nom }),
+  charger: (wf, id) =>
+    set({
+      nodes: wf.nodes.map((n) => ({ id: n.id, type: n.type, position: n.position, data: n.data })),
+      edges: wf.edges.map((e, i) => ({ ...e, id: e.id ?? `e${i}` })),
+      workflowId: id,
+      nom: wf.name,
+      erreurs: [],
+      ...traceVide,
+    }),
 
-  loadFromWorkflow: (wf) => {
-    const nodes: Node<BlocData>[] = wf.blocs.map((b) => ({
-      id: b.id,
-      type: 'blocNode',
-      position: b.position,
-      data: { label: b.label, type: b.type, config: b.config },
-      style: { border: `2px solid ${TYPE_COULEUR[b.type] ?? '#888'}` },
-    }))
-    const edges: Edge[] = wf.aretes.map((a) => ({
-      id: a.id,
-      source: a.source,
-      target: a.target,
-      animated: false,
-    }))
-    set({ nodes, edges, workflowId: wf.id, workflowNom: wf.nom })
-  },
-
-  toWorkflow: (): Workflow => {
-    const { nodes, edges, workflowId, workflowNom } = get()
+  exporter: () => {
+    const { nodes, edges, workflowId, nom } = get()
     return {
-      id: workflowId ?? `wf-${Date.now()}`,
-      nom: workflowNom,
-      blocs: nodes.map((n) => ({
-        id: n.id,
-        type: n.data.type,
-        label: n.data.label,
-        config: n.data.config,
-        position: n.position,
-      })),
-      aretes: edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-      })),
+      id: workflowId ?? '',
+      name: nom,
+      nodes: nodes.map((n) => ({ id: n.id, type: n.type!, position: n.position, data: n.data })),
+      edges: edges.map(({ id, source, target, sourceHandle, targetHandle }) => ({ id, source, target, sourceHandle, targetHandle })),
     }
   },
 
-  setRunId: (id) => set({ runId: id }),
-  addEvenement: (evt) => set((s) => ({ evenements: [...s.evenements, evt] })),
-  setEnCours: (v) => set({ enCours: v }),
-  setInterrupted: (v, calls = []) =>
-    set({ interrupted: v, pendingToolCalls: calls }),
-  resetRun: () =>
-    set({ runId: null, evenements: [], enCours: false, interrupted: false, pendingToolCalls: [] }),
+  notifier: (message) => {
+    set({ notification: message })
+    setTimeout(() => set((s) => (s.notification === message ? { notification: '' } : s)), 4000)
+  },
+
+  nouvelleTrace: (runId) => set({ ...traceVide, runId, statut: runId ? 'running' : null }),
+
+  recevoir: (evt) =>
+    set((s) => {
+      if (s.evenements.some((e) => e.id === evt.id)) return s // reconnexion SSE
+      const suite: Partial<Etat> = { evenements: [...s.evenements, evt] }
+      if (evt.type === 'node_start') suite.blocActif = evt.data.node as string
+      if (evt.type === 'interrupt') {
+        suite.statut = 'waiting'
+        suite.blocActif = (evt.data.actions as Array<{ node: string }>)[0]?.node ?? null
+      }
+      if (evt.type === 'decision') suite.statut = 'running'
+      if (evt.type === 'end') {
+        suite.statut = evt.data.status as Statut
+        suite.blocActif = null
+      }
+      return suite
+    }),
 }))
